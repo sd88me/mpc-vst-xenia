@@ -25,10 +25,15 @@
 // kept and returned from a save until the engine is ready.
 
 #include "mpc_plugin.h"
+#include "pad_favourites.h"
+#include "MpcBounce.h"
 
 extern "C" {
 #include "engine.h"
 extern "C" void xenia_render_float(void* inst, float* out, int frames);   // src/dsp/xenia_engine.cpp: the ring as float stereo
+extern "C" bool xenia_begin_offline(void* inst);
+extern "C" void xenia_end_offline(void* inst);
+extern "C" void xenia_render_offline(void* inst, float* out, int frames);
 }
 #include "params_gen.h"
 
@@ -44,6 +49,7 @@ extern "C" void xenia_render_float(void* inst, float* out, int frames);   // src
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -51,17 +57,29 @@ extern "C" void xenia_render_float(void* inst, float* out, int frames);   // src
 #define XENIA_NAME "Xenia"
 #endif
 #ifndef XENIA_UID
-#define XENIA_UID 'X', 'e', 'n', 'A'
+#define XENIA_UID "XenA"
 #endif
-#define XENIA_FOURCC(...) MPC_FOURCC(__VA_ARGS__)   // expands XENIA_UID before MPC_FOURCC counts its arguments
 #ifndef XENIA_VERSION
-#define XENIA_VERSION 1100
+#define XENIA_VERSION 1200
+#endif
+
+#if defined(XENIA_ZIG_DSO_FINALIZE)
+extern "C" void* __dso_handle;
+extern "C" void __cxa_finalize(void*) noexcept;
+
+// Zig links this Linux module without the CRT finalizer for C++ static objects.
+// Finalize this module's registrations before dlclose unmaps their code.
+__attribute__((destructor)) static void finalizeZigModule() noexcept
+{
+    __cxa_finalize(&__dso_handle);
+}
 #endif
 
 namespace {
 
 const int kEngineRate = 44100;
 const int kChunk = 128;
+constexpr VstIntPtr kOfflineProcessLevel = 4;
 const int kStateMax = 4096;   // the engine's state is ~650 bytes (header + 265-byte sound as hex)
 
 mpc::PluginInfo makeInfo()
@@ -69,7 +87,7 @@ mpc::PluginInfo makeInfo()
     mpc::PluginInfo i;
     i.name = XENIA_NAME;
     i.vendor = "sd88me";
-    i.uniqueId = XENIA_FOURCC(XENIA_UID);
+    i.uniqueId = MPC_FOURCC(XENIA_UID[0], XENIA_UID[1], XENIA_UID[2], XENIA_UID[3]);
     i.version = XENIA_VERSION;
     i.isInstrument = true;
     i.numInputs = 0;
@@ -124,9 +142,8 @@ public:
         lastPos_.assign(n, -1.0f);
         textHash_.assign(n, 0u);
 
-        // The engine reads <data dir>/roms/; 1.x's data dir was <plugin folder>/xenia (MODULE_SUBDIR). (Not mpc::contentPath(): a
-        // function-local static std::string.)
-        const std::string folder = mpc::detail::computePluginFolder();
+        // Keep the installed 1.x data layout for ROMs, banks, favourites and skin selection.
+        const std::string folder = mpc::pluginFolder();
         dataDir_ = folder + "/xenia";
         eng_ = mpc_engine();
         inst_ = eng_->create(dataDir_.c_str());
@@ -155,8 +172,7 @@ public:
     void prepare(double sampleRate, int) override
     {
         step_ = sampleRate > 1000 ? (double)kEngineRate / sampleRate : 1.0;
-        frac_ = 0;
-        have_ = 0;
+        resetResampler();
     }
 
     void reset() override
@@ -169,6 +185,24 @@ public:
     void process(mpc::ProcessContext& ctx) override
     {
         if (!inst_) return;
+        const auto level = host_ && effect_ ? host_(effect_, audioMasterGetCurrentProcessLevel, 0, 0, nullptr, 0) : 0;
+        const bool offline = level == kOfflineProcessLevel ||
+            (level == 0 && bounce_.observing() && bounce_.begin(audioTime(), static_cast<int64_t>(1.e9 * ctx.numFrames * step_ / kEngineRate)));
+        if (offline && !offline_) {
+            offline_ = xenia_begin_offline(inst_);
+            if (offline_) resetResampler();
+        } else if (!offline && offline_) {
+            endOffline();
+        }
+        const auto& transport = ctx.transport;
+        const bool valid = transport.ppqValid && transport.tempoValid;
+        // At other sample rates renderOut has already read some of the source
+        // frames into its resampler. Align the transport to the next ring read.
+        const double prefetched = std::fabs(step_ - 1.0) < 1e-9 ? 0.0 :
+                                  srcLen_ - srcPos_ + have_ - frac_;
+        const double ppq = transport.ppqPos + prefetched * transport.bpm / (60.0 * kEngineRate);
+        eng_->song_pos(inst_, valid && transport.ppqPos >= 0.0 ? ppq : -1.0,
+                       valid ? transport.bpm : 0.0, transport.playing, ctx.numFrames);
         float* L = ctx.outputs[0];
         float* R = ctx.numOutputs > 1 ? ctx.outputs[1] : nullptr;
         int frame = 0, mi = 0;
@@ -177,7 +211,8 @@ public:
             while (mi < ctx.numMidiEvents && ctx.midi[mi].sampleOffset <= frame)
             {
                 const mpc::MidiEvent& e = ctx.midi[mi++];
-                eng_->midi(inst_, e.data, e.size);
+                const auto pad = padFavourites_.midi(e.data, e.size, !offline && !ctx.transport.playing && !loading_.load());
+                if (pad == PadFavourites::MidiResult::Pass) eng_->midi(inst_, e.data, e.size);
             }
             int end = ctx.numFrames;
             if (mi < ctx.numMidiEvents) end = std::min(std::max(ctx.midi[mi].sampleOffset, frame + 1), ctx.numFrames);
@@ -195,6 +230,12 @@ public:
     {
         if (index < 0 || index >= kNumParams || !inst_) return;
         if (t_pushing == index) return;          // the host echoing what the worker just told it
+        if (index == kPadFavBank)
+        {
+            if (!loading_.load() && std::isfinite(plain))
+                padFavourites_.setBank(static_cast<int>(std::lround(std::clamp(plain, 0.0f, 4.0f))));
+            return;
+        }
         if (index == kSkin)                      // global, not part of a project: a project load leaves it alone (the worker re-asserts it)
         {
             const int v = plain >= 0.5f ? 1 : 0;
@@ -204,9 +245,14 @@ public:
         }
         const PSpec& s = g_pspecs[index];
         if (s.flags & (kUi | kReserved)) return;
+        if (loading_.load())
+        {
+            if ((s.flags & kMomentary) && !(s.flags & kTile) && plain >= 0.5f)
+                markForRelease(index);
+            return;                             // an MPC chunk is restoring values, not invoking actions
+        }
         if (s.flags & kLocal) { localChanged(index, plain); return; }
         const long long prevAt = hostAt_[index].exchange(nowMs());   // the host's previous move of it (for "a turn": see PRESET below)
-        if (loading_.load()) return;             // an MPC chunk is restoring values: the engine state follows as extra state
         if ((s.flags & kChoice) && get(kUiParam) > 0.5f)   // a pick from the open drawn list closes it
         {
             store(kUiParam, 0.0f);
@@ -215,12 +261,12 @@ public:
         if ((s.flags & kText) && !(s.flags & kTile)) return;   // a readout's counter: nothing to send
         if (s.flags & kMomentary)
         {
-            if (plain < 0.5f) { held_[index].store(false); if (s.flags & kTile) hostMoved_[index].store(true); return; }
+            if (plain < 0.5f) { held_[index].store(false); if (s.flags & kTile) markHostMoved(index); return; }
             if (held_[index].exchange(true)) return;
             engineSet(s.key, "1");               // the engine's own verbs (preset_next wraps, tiles pick, PANIC, INIT PATCH ...)
-            if (s.flags & kStep) hostMoved_[s.stepTarget].store(true);
-            if (s.flags & kTile) hostMoved_[index].store(true);   // the tile shows "<key>_on", read back by the worker
-            else release_[index].store(true);
+            if (s.flags & kStep) markHostMoved(s.stepTarget);
+            if (s.flags & kTile) markHostMoved(index);   // the tile shows "<key>_on", read back by the worker
+            else markForRelease(index);
             return;
         }
         // whole numbers and options: settle toward the move, then send
@@ -257,11 +303,12 @@ public:
             v = s.min + steps;
             // Where it landed reaches the host from the worker ~10 ms later: the host's own value is left as it set it until then,
             // so a set reads back unchanged (host_sim's sweep checks that).
-            if (std::fabs(getNormalised(index) * span - steps) > 0.001f) hostMoved_[index].store(true);
+            if (std::fabs(getNormalised(index) * span - steps) > 0.001f) markHostMoved(index);
         }
         if (index == 0)   // debounced (see the header comment)
         {
-            pend0Value_.store(v);
+            std::lock_guard<std::mutex> g(stateMu_);
+            pend0Value_ = v;
             pend0At_.store(nowMs());
             return;
         }
@@ -271,7 +318,13 @@ public:
 
     bool formatValue(int index, float plain, std::string& out) override
     {
-        (void)plain;
+        if (index == kPadFavBank)
+        {
+            static const char* const banks[] = {"Off", "1-16", "17-32", "33-48", "49-64"};
+            const float value = std::isfinite(plain) ? std::clamp(plain, 0.0f, 4.0f) : 0.0f;
+            out = banks[static_cast<int>(std::lround(value))];
+            return true;
+        }
         if (index < 0 || index >= kNumParams) return false;
         const PSpec& s = g_pspecs[index];
         char buf[128];
@@ -292,6 +345,9 @@ public:
     void loadExtraState(const uint8_t* data, size_t size) override
     {
         if (!data || !size) return;
+        std::lock_guard<std::mutex> padLock(padRecallMu_);
+        padFavourites_.setBank(0);
+        store(kPadFavBank, 0.0f);
         ignoreProgUntil_.store(nowMs() + 2000);   // the host re-picks the saved program after a project load: the project's sound wins
         closeKeyboard(true);                      // a project saved with the keyboard open restored kb_open = 1: push it closed
         applyState(std::string(reinterpret_cast<const char*>(data), strnlen(reinterpret_cast<const char*>(data), size)));
@@ -303,6 +359,9 @@ public:
         if (!data || !size) return false;
         const std::string s(data, strnlen(data, size));
         if (!isState(s)) return false;
+        std::lock_guard<std::mutex> padLock(padRecallMu_);
+        padFavourites_.setBank(0);
+        store(kPadFavBank, 0.0f);
         ignoreProgUntil_.store(nowMs() + 2000);
         closeKeyboard(true);
         applyState(s);
@@ -311,14 +370,55 @@ public:
 
     std::atomic<bool> loading_{false};   // set around an MPC chunk load (wrapped effSetChunk)
     void requestResync() { resync_.store(true); }
+    std::mutex& programMutex() { return programMu_; }
+
+    void audioLifecycle(VstInt32 opcode, VstIntPtr value)
+    {
+        switch (opcode) {
+        case effStopProcess:
+            bounce_.stop();
+            endOffline();
+            break;
+        case effSetBlockSize:
+            if (value > 0) bounce_.setBlockSize();
+            break;
+        case effStartProcess:
+            bounce_.start();
+            break;
+        case effMainsChanged:
+            if (!value) endOffline();
+            break;
+        }
+    }
 
 private:
+    static int64_t audioTime()
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void resetResampler()
+    {
+        frac_ = 0;
+        have_ = srcPos_ = srcLen_ = 0;
+    }
+
+    void endOffline()
+    {
+        if (!offline_) return;
+        xenia_end_offline(inst_);
+        offline_ = false;
+        resetResampler();
+    }
+
     // 44.1 kHz engine -> host rate. At 44.1 kHz the engine renders straight into the output.
     void renderOut(float* L, float* R, int n)
     {
+        const auto render = offline_ ? &xenia_render_offline : &xenia_render_float;
         if (std::fabs(step_ - 1.0) < 1e-9)
         {
-            xenia_render_float(inst_, pcm_, n);
+            render(inst_, pcm_, n);
             for (int i = 0; i < n; ++i)
             {
                 L[i] = pcm_[2 * i];
@@ -331,7 +431,13 @@ private:
             while (have_ < 2 || frac_ >= 1.0)   // keep two source frames: [0] at frac_ = 0, [1] at 1
             {
                 if (have_ >= 2) { src_[0] = src_[2]; src_[1] = src_[3]; --have_; frac_ -= 1.0; }
-                if (srcPos_ >= srcLen_) { xenia_render_float(inst_, pcm_, kChunk); srcPos_ = 0; srcLen_ = kChunk; }
+                if (srcPos_ >= srcLen_) {
+                    // Bound offline lookahead to the current MIDI segment plus
+                    // the source frame needed by linear interpolation.
+                    srcLen_ = offline_ ? std::clamp(static_cast<int>(frac_ + (n - i - 1) * step_) + 2 - have_, 1, kChunk) : kChunk;
+                    render(inst_, pcm_, srcLen_);
+                    srcPos_ = 0;
+                }
                 src_[have_ * 2] = pcm_[srcPos_ * 2];
                 src_[have_ * 2 + 1] = pcm_[srcPos_ * 2 + 1];
                 ++srcPos_;
@@ -384,8 +490,11 @@ private:
     void applyState(const std::string& s)
     {
         if (!inst_ || !isState(s)) return;
+        std::lock_guard<std::mutex> g(stateMu_);
+        pend0At_.store(0);
         engineSet("state", s.c_str());
-        if (!engineReady()) { std::lock_guard<std::mutex> g(stateMu_); pendingState_ = s; }
+        if (!engineReady()) pendingState_ = s;
+        else pendingState_.clear();
         resync_.store(true);
     }
 
@@ -417,6 +526,18 @@ private:
     }
 
     // ---- worker: debounced parameter 0, momentary releases, everything the engine changes by itself -----------------------------
+    void markHostMoved(int index)
+    {
+        hostMoved_[index].store(true);
+        pendingReadback_.store(true);
+    }
+
+    void markForRelease(int index)
+    {
+        release_[index].store(true);
+        pendingRelease_.store(true);
+    }
+
     void pushValue(int i, float plain)
     {
         told_[i] = plain;
@@ -439,26 +560,51 @@ private:
     void tickOnce(bool force)
     {
         if (!inst_) return;
+        if (padFavourites_.pending())
+        {
+            std::lock_guard<std::mutex> padLock(padRecallMu_);
+            if (const int slot = padFavourites_.take(); slot >= 0 && !loading_.load() && engineReady())
+            {
+                if (loadFav(slot, true))
+                {
+                    std::lock_guard<std::mutex> programLock(programMu_);
+                    currentProgram_ = lastProgram_ = slot + 1;
+                    wantDisplay_ = true;
+                }
+            }
+        }
         const long long now = nowMs();
         ++tick_;
-        const long long p0 = pend0At_.load();
-        if (p0 && (force || now - p0 >= 40))
+        if (pend0At_.load())
         {
-            pend0At_.store(0);
-            const float v = pend0Value_.load();
-            char buf[24];
-            if (engineGet(g_pspecs[0].key, buf, sizeof buf) && std::atoi(buf) != (int)std::lround(v)) sendValue(0, v);
-            told_[0] = -1.0e9f;   // read back below
-            hostMoved_[0].store(true);
+            std::lock_guard<std::mutex> g(stateMu_);
+            const long long p0 = pend0At_.load();
+            if (p0 && (force || now - p0 >= 40))
+            {
+                pend0At_.store(0);
+                const float v = pend0Value_;
+                char buf[24];
+                if (engineGet(g_pspecs[0].key, buf, sizeof buf) && std::atoi(buf) != (int)std::lround(v)) sendValue(0, v);
+                told_[0] = -1.0e9f;   // read back below
+                markHostMoved(0);
+            }
         }
-        for (int i = 0; i < kNumParams; ++i)
-            if (release_[i].exchange(false)) { held_[i].store(false); pushValue(i, 0.0f); }
+        // Clear each summary flag before scanning. A host change racing the scan
+        // either gets picked up now or leaves the flag set for the next tick.
+        if (pendingRelease_.exchange(false) || force)
+            for (int i = 0; i < kNumParams; ++i)
+                if (release_[i].load() && release_[i].exchange(false))
+                {
+                    held_[i].store(false);
+                    pushValue(i, 0.0f);
+                }
         {   // a favourite picked in the MPC's PRESET menu (not the re-pick that follows a project load: the project's sound wins)
-            const int prog = currentProgram();
+            const int prog = readProgram();
             if (prog != lastProgram_)
             {
                 lastProgram_ = prog;
                 if (prog > 0 && now >= ignoreProgUntil_.load()) loadFav(prog - 1);
+                else activeFavourite_.store(-1);
             }
         }
         if (favDirty_.exchange(false)) { saveFavs(); wantDisplay_ = true; }   // new names in the PRESET menu
@@ -469,7 +615,8 @@ private:
         }
         if (std::lround(get(kSkin)) != skin_.load()) pushValue(kSkin, (float)skin_.load());
         if (notifyUi_.exchange(false)) { t_pushing = kUiParam; notifyHostParameterChanged(kUiParam); t_pushing = -1; }
-        if (resync_.exchange(false))
+        const bool resync = resync_.exchange(false);
+        if (resync)
         {
             for (int i = 0; i < kNumParams; ++i) { told_[i].store(-1.0e9f); hostMoved_[i].store(true); }
             std::fill(textHash_.begin(), textHash_.end(), 0u);
@@ -485,11 +632,12 @@ private:
             if (r != lastRev_) { lastRev_ = r; full = true; }
         }
         int changed = 0;
-        for (int i = 0; i < kNumParams; ++i)   // the engine's keys: the released ones and those appended after the favourite keys
+        const bool readback = pendingReadback_.exchange(false) || full || resync;
+        for (int i = 0; readback && i < kNumParams; ++i)   // the engine's keys: the released ones and those appended after the favourite keys
         {
             const PSpec& s = g_pspecs[i];
             if (s.flags & (kUi | kReserved | kLocal)) continue;
-            const bool moved = hostMoved_[i].exchange(false);
+            const bool moved = hostMoved_[i].load() && hostMoved_[i].exchange(false);
             if (!(moved || full)) continue;
             if (s.flags & kTile)
             {
@@ -501,9 +649,9 @@ private:
                 continue;
             }
             if (!(s.flags & kPolled)) continue;
-            if (i == 0 && pend0At_.load()) { if (moved) hostMoved_[0].store(true); continue; }
+            if (i == 0 && pend0At_.load()) { if (moved) markHostMoved(0); continue; }
             // while the host is still moving it, don't send the engine's value back under the finger; read it back once it has rested
-            if (!force && now - hostAt_[i].load() < 300) { if (moved || full) hostMoved_[i].store(true); continue; }
+            if (!force && now - hostAt_[i].load() < 300) { markHostMoved(i); continue; }
             if (!engineGet(s.key, buf, sizeof buf)) continue;
             float v;
             if ((s.flags & kChoice) && isPlayTarget(s.key))   // the engine answers with the label
@@ -620,14 +768,34 @@ private:
 
     void nameProgram(int i)   // favMu_ held
     {
+        std::lock_guard<std::mutex> programLock(programMu_);
         programs_[(size_t)i + 1].name = std::to_string(i + 1) + " " + (favs_[(size_t)i].used ? favs_[(size_t)i].name : std::string("--"));
     }
 
-    void loadFav(int slot)   // worker thread
+    unsigned soundGeneration()
+    {
+        char value[24];
+        return engineGet("sound_gen", value, sizeof value) ? std::strtoul(value, nullptr, 10) : 0;
+    }
+
+    int activeFavourite()
+    {
+        return soundGeneration() == favouriteSoundGen_.load() ? activeFavourite_.load() : -1;
+    }
+
+    bool loadFav(int slot, bool keepActiveOnEmpty = false)
     {
         std::string st;
         { std::lock_guard<std::mutex> g(favMu_); if (slot >= 0 && slot < kFavSlots && favs_[(size_t)slot].used) st = favs_[(size_t)slot].state; }
-        if (!st.empty()) applyState(st);
+        if (!st.empty())
+        {
+            applyState(st);
+            favouriteSoundGen_.store(soundGeneration());
+            activeFavourite_.store(slot);
+            return true;
+        }
+        if (!keepActiveOnEmpty) activeFavourite_.store(-1);
+        return false;
     }
 
     void localChanged(int index, float plain)
@@ -635,7 +803,7 @@ private:
         if (!(g_pspecs[index].flags & kMomentary)) return;   // kb_open / fav_name: set by the plugin only
         if (plain < 0.5f) { held_[index].store(false); return; }
         if (held_[index].exchange(true)) return;
-        release_[index].store(true);   // a momentary: back to 0 on the next worker pass
+        markForRelease(index);   // a momentary: back to 0 on the next worker pass
         const long long now = nowMs();
         if (now - lastFire_[(size_t)index] < 250) return;   // the second report of one tap
         lastFire_[(size_t)index] = now;
@@ -649,11 +817,18 @@ private:
             kbDirty_.store(true);
             return;
         }
+        if (index == kReload)
+        {
+            const int slot = activeFavourite();
+            if (slot >= 0) loadFav(slot);
+            else engineSet("reload_patch", "1");
+            return;
+        }
         if (index == kRandom)
         {
             engineSet("random_sound", "1");
             for (int i = 0; i < kNumEngineParams; ++i)
-                if (!std::strcmp(g_pspecs[i].key, "preset") || !std::strcmp(g_pspecs[i].key, "bank_index")) { told_[i].store(-1.0e9f); hostMoved_[i].store(true); }
+                if (!std::strcmp(g_pspecs[i].key, "preset") || !std::strcmp(g_pspecs[i].key, "bank_index")) { told_[i].store(-1.0e9f); markHostMoved(i); }
             return;
         }
         if (index == kFavAdd)   // open the naming keyboard on the sound's name; the sound is taken now, SAVE stores it
@@ -682,7 +857,7 @@ private:
         }
         if (index == kFavDel)   // the favourite that is picked now
         {
-            const int prog = currentProgram();
+            const int prog = readProgram();
             if (prog < 1 || prog > kFavSlots) return;
             bool had;
             {
@@ -690,7 +865,11 @@ private:
                 had = favs_[(size_t)prog - 1].used;
                 if (had) { favs_[(size_t)prog - 1] = Fav(); nameProgram(prog - 1); }
             }
-            if (had) favDirty_.store(true);
+            if (had)
+            {
+                if (activeFavourite_.load() == prog - 1) activeFavourite_.store(-1);
+                favDirty_.store(true);
+            }
         }
     }
 
@@ -730,10 +909,29 @@ private:
         int slot = -1;
         {
             std::lock_guard<std::mutex> g(favMu_);
+            const auto comparable = [](std::string_view state) {
+                // Older builds stored the complete patch hex without its closing quote.
+                while (!state.empty() && (state.back() == '}' || state.back() == '"')) state.remove_suffix(1);
+                return state;
+            };
+            const auto matches = [&](int i) {
+                return i >= 0 && favs_[(size_t)i].used && comparable(favs_[(size_t)i].state) == comparable(v.state);
+            };
+            const int active = activeFavourite();
+            if (matches(active)) slot = active;
+            for (int i = 0; i < kFavSlots && slot < 0; ++i) if (matches(i)) slot = i;
             for (int i = 0; i < kFavSlots && slot < 0; ++i) if (!favs_[(size_t)i].used) slot = i;
             if (slot >= 0) { favs_[(size_t)slot] = v; nameProgram(slot); }
         }
-        if (slot >= 0) favDirty_.store(true);
+        if (slot >= 0)
+        {
+            if (engineState() == v.state)
+            {
+                favouriteSoundGen_.store(soundGeneration());
+                activeFavourite_.store(slot);
+            }
+            favDirty_.store(true);
+        }
     }
 
 public:
@@ -755,8 +953,9 @@ private:
     std::thread worker_;
     std::atomic<bool> quit_{false};
     std::atomic<bool> resync_{true}, notifyUi_{false};
+    std::atomic<bool> pendingRelease_{false}, pendingReadback_{false};
     std::atomic<long long> pend0At_{0};
-    std::atomic<float> pend0Value_{0.0f};
+    float pend0Value_ = 0.0f;                 // stateMu_ protects updates with pend0At_
     std::atomic<bool>* held_ = nullptr;
     std::atomic<bool>* release_ = nullptr;
     std::atomic<bool>* hostMoved_ = nullptr;   // read this one back and tell the host on the next pass
@@ -779,8 +978,20 @@ private:
     std::atomic<bool> skinDirty_{false};
     std::mutex skinMu_;
     std::atomic<long long> ignoreProgUntil_{0};
+    PadFavourites padFavourites_;
+    std::mutex padRecallMu_; // Serialize pad recall with project restoration.
+    std::mutex programMu_; // Protect the host's programme selection and names.
+    int readProgram()
+    {
+        std::lock_guard<std::mutex> programLock(programMu_);
+        return currentProgram();
+    }
+    std::atomic<int> activeFavourite_{-1};
+    std::atomic<unsigned> favouriteSoundGen_{0};
     int lastProgram_ = 0;   // worker thread
     // audio thread: resampler
+    MpcBounce bounce_;
+    bool offline_ = false;
     double step_ = 1.0, frac_ = 0;
     int have_ = 0, srcPos_ = 0, srcLen_ = 0;
     float src_[4] = {0, 0, 0, 0};
@@ -795,24 +1006,30 @@ private:
 // The same entry as MPC_PLUGIN_ENTRY, plus a wrapped effSetChunk: an "MPCP" chunk loads with engine writes held back (the engine
 // state in its extra part is the truth); a 1.x chunk (the engine's state JSON) goes to the engine as before.
 namespace {
-VstIntPtr (*g_origDispatcher)(AEffect*, VstInt32, VstInt32, VstIntPtr, void*, float) = nullptr;
-
 VstIntPtr xeniaDispatcher(AEffect* e, VstInt32 opcode, VstInt32 index, VstIntPtr value, void* ptr, float opt)
 {
+    if (e->object) static_cast<XeniaPlugin*>(e->object)->audioLifecycle(opcode, value);
+    if (e->object && (opcode == effSetProgram || opcode == effGetProgram ||
+                      opcode == effGetProgramName || opcode == effGetProgramNameIndexed))
+    {
+        auto* plugin = static_cast<XeniaPlugin*>(e->object);
+        std::lock_guard<std::mutex> programLock(plugin->programMutex());
+        return mpc::detail::dispatcher(e, opcode, index, value, ptr, opt);
+    }
     if (opcode == effSetChunk && e->object && ptr && value > 0)
     {
         XeniaPlugin* p = static_cast<XeniaPlugin*>(e->object);
         if (value >= 4 && std::memcmp(ptr, "MPCP", 4) == 0)
         {
             p->loading_.store(true);
-            const VstIntPtr r = g_origDispatcher(e, opcode, index, value, ptr, opt);
+            const VstIntPtr r = mpc::detail::dispatcher(e, opcode, index, value, ptr, opt);
             p->loading_.store(false);
             p->requestResync();
             return r;
         }
         return p->loadLegacy(static_cast<const char*>(ptr), (size_t)value) ? 1 : 0;
     }
-    return g_origDispatcher(e, opcode, index, value, ptr, opt);
+    return mpc::detail::dispatcher(e, opcode, index, value, ptr, opt);
 }
 } // namespace
 
@@ -832,7 +1049,6 @@ extern "C" MPC_EXPORT AEffect* VSTPluginMain(audioMasterCallback host)
 {
     if (host != nullptr && host(nullptr, audioMasterVersion, 0, 0, nullptr, 0.0f) == 0) return nullptr;   // host is VST1 only
     AEffect* e = mpc::detail::createEffect(new XeniaPlugin(), host);
-    if (e && !g_origDispatcher) g_origDispatcher = e->dispatcher;
     if (e) e->dispatcher = xeniaDispatcher;
     return e;
 }

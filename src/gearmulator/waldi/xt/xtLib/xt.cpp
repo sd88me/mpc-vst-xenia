@@ -3,6 +3,7 @@
 #include "xtBuildconfig.h"
 #include "synthLib/midiTypes.h"
 
+#include "dsp56kBase/audioworkgroup.h"
 #include "dsp56kBase/threadtools.h"
 
 #include "xtHardware.h"
@@ -10,6 +11,13 @@
 
 namespace xt
 {
+#if defined(__linux__)
+	Xt::WorkerThreads Xt::getWorkerThreads() const
+	{
+		return {m_hw->getDSP(m_hw->getMainDspIdx()).workerHandle(), m_ucThread->native_handle()};
+	}
+#endif
+
 	Xt::Xt(const std::vector<uint8_t>& _romData, const std::string& _romName, const bool _voiceExpansion/* = false*/)
 	{
 		m_hw.reset(new Hardware(_romData, _romName, _voiceExpansion));
@@ -19,18 +27,6 @@ namespace xt
 
 		m_midiOutBuffer.reserve(1024);
 
-		m_ucThread.reset(new std::thread([&]()
-		{
-			dsp56k::ThreadTools::setCurrentThreadPriority(dsp56k::ThreadPriority::Highest);
-			dsp56k::ThreadTools::setCurrentThreadName("MC68331");
-			while(!m_destroy)
-				processUcThread();
-			m_destroy = false;
-			m_hw->ucThreadTerminated();
-		}));
-
-		m_hw->initVoiceExpansion();
-
 		m_hw->getUC().setLcdDirtyCallback([this]
 		{
 			m_dirtyFlags.fetch_or(static_cast<uint32_t>(DirtyFlags::Lcd));
@@ -39,6 +35,22 @@ namespace xt
 		{
 			m_dirtyFlags.fetch_or(static_cast<uint32_t>(DirtyFlags::Leds));
 		});
+
+		m_ucThread.reset(new std::thread([&]()
+		{
+			dsp56k::ThreadTools::setCurrentThreadPriority(dsp56k::ThreadPriority::Highest);
+			dsp56k::ThreadTools::setCurrentThreadName("MC68331");
+			dsp56k::AudioWorkgroup::Member workgroup;
+			while(!m_destroy.load(std::memory_order_acquire))
+			{
+				workgroup.update();
+				processUcThread();
+			}
+			m_hw->ucThreadTerminated();
+			m_destroy.store(false, std::memory_order_release);
+		}));
+
+		m_hw->initVoiceExpansion();
 	}
 
 	Xt::~Xt()
@@ -49,11 +61,12 @@ namespace xt
 		// we need to have passed the boot stage
 		m_hw->processAudio(1);
 
-		m_destroy = true;
+		m_destroy.store(true, std::memory_order_release);
+		m_hw->requestUcTermination();
 
 		// DSP needs to run to let the uc thread wake up
 		const auto& esai = m_hw->getDSP(m_hw->getMainDspIdx()).getPeriph().getEssi0();
-		while(m_destroy)
+		while(m_destroy.load(std::memory_order_acquire))
 		{
 			if(!esai.getAudioOutputs().empty())
 				m_hw->processAudio(1);

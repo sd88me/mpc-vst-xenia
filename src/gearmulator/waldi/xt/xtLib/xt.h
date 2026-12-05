@@ -6,6 +6,9 @@
 
 #include <thread>
 #include <atomic>
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 
 #include "xtButtons.h"
 #include "xtLeds.h"
@@ -49,6 +52,12 @@ namespace xt
 
 		bool isBootCompleted() const;
 
+#if defined(__linux__)
+		struct WorkerThreads { pthread_t dsp, microcontroller; };
+		// Available after Device has finished booting the firmware.
+		WorkerThreads getWorkerThreads() const;
+#endif
+
 		DirtyFlags getDirtyFlags();
 
 		void readLCD(std::array<char, 80>& _lcdData) const;
@@ -68,7 +77,7 @@ namespace xt
 		std::vector<uint8_t> m_midiOutBuffer;
 
 		std::unique_ptr<std::thread> m_ucThread;
-		bool m_destroy = false;
+		std::atomic<bool> m_destroy{false};
 		std::atomic<uint32_t> m_dirtyFlags = 0;
 	};
 }

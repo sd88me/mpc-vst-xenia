@@ -24,7 +24,11 @@ namespace xt
 		, m_midi(m_uc)
 	{
 		if(!m_rom.isValid())
-			throw synthLib::DeviceException(synthLib::DeviceError::FirmwareMissing);
+		{
+			throw synthLib::DeviceException(synthLib::DeviceError::FirmwareMissing,
+				"A Microwave II/XT ROM is required, but was not found: the full ROM as one 256 KB .bin file, or its two "
+				"halves as two 128 KB .bin files.");
+		}
 
 		if (m_useVoiceExpansion)
 		{
@@ -44,11 +48,15 @@ namespace xt
 
 	Hardware::~Hardware()
 	{
+		// Stop every DSP thread before anything they use is destroyed: the ESAI callback writes MIDI into m_midi, which
+		// is destroyed before m_dsps, and with voice expansion the ESSI1 callback of one DSP writes into the next one.
+		// join() terminates the thread first, which also unblocks its audio rings
 		for(const auto& dsp : m_dsps)
 		{
-			dsp->getPeriph().getEssi0().setCallback({});
-			dsp->getPeriph().getEssi1().setCallback({});
+			if(dsp->hasThread())
+				dsp->thread().join();
 		}
+		m_dsps.clear();
 	}
 
 	void Hardware::process()
@@ -208,6 +216,8 @@ namespace xt
 	void Hardware::processUcCycle()
 	{
 		syncUcToDSP();
+		if(m_terminateUcThread)
+			return;
 
 		const auto deltaCycles = m_uc.exec();
 		if(m_esaiFrameIndex > 0)
@@ -241,8 +251,7 @@ namespace xt
 			return;
 
 		m_midi.process(_frames);
-
-		beginProcessAudio();
+		m_midiIn.refill();
 
 		// DSP3 (index 1) outputs final audio on ESSI0, single DSP uses index 0
 		auto& essiMain = m_dsps[getMainDspIdx()]->getPeriph().getEssi0();
@@ -272,50 +281,15 @@ namespace xt
 		outputs[10] = m_dummyOutput.data();
 		outputs[11] = m_dummyOutput.data();
 
+		// Reserve room for the boot input and the maximum extra latency before writing a batch.
+		constexpr uint32_t maxFrames = dsp56k::g_audioRingSize / 2 - dsp56k::g_audioStartupFrames;
 		while (_frames)
 		{
-			const auto processCount = std::min(_frames, static_cast<uint32_t>(1024));
+			const auto processCount = std::min(_frames, maxFrames);
 			_frames -= processCount;
 
 			if (m_useVoiceExpansion)
 			{
-				// One-shot DMA diagnostic after ~2 seconds of runtime
-				static bool dmaDiagDone = false;
-				if (!dmaDiagDone && m_esaiFrameIndex > 800000)
-				{
-					dmaDiagDone = true;
-					for (uint32_t dspIdx = 0; dspIdx < getDspCount(); ++dspIdx)
-					{
-						auto& dma = m_dsps[dspIdx]->getPeriph().getDMA();
-						for (uint32_t ch = 0; ch < 6; ++ch)
-						{
-							const auto dcr = dma.getDCR(ch);
-							if (dcr == 0) continue;
-							const auto de = (dcr >> 23) & 1;
-							const auto tm = (dcr >> 19) & 7;
-							const auto rs = (dcr >> 11) & 0x1f;
-							LOG("DMA DIAG: DSP" << dspIdx << " DMA" << ch
-								<< " DCR=" << HEX(dcr) << " DE=" << de << " TM=" << tm << " RS=" << rs
-								<< " DSR=" << HEX(dma.getDSR(ch)) << " DDR=" << HEX(dma.getDDR(ch))
-								<< " DCO=" << HEX(dma.getDCO(ch))
-								<< " hasTrigger(Essi1TX)=" << dma.hasTrigger(dsp56k::DmaChannel::RequestSource::Essi1TransmitData));
-						}
-						auto& essi1 = m_dsps[dspIdx]->getPeriph().getEssi1();
-						auto& essi0 = m_dsps[dspIdx]->getPeriph().getEssi0();
-						LOG("DMA DIAG: DSP" << dspIdx
-							<< " ESSI1 txOut=" << essi1.getAudioOutputs().size()
-							<< " rxIn=" << essi1.getAudioInputs().size()
-							<< " TE=" << essi1.hasEnabledTransmitters()
-							<< " RE=" << essi1.hasEnabledReceivers()
-							<< " CRA=" << HEX(static_cast<uint32_t>(essi1.getCRA()))
-							<< " CRB=" << HEX(static_cast<uint32_t>(essi1.getCRB()))
-							<< " SR=" << HEX(static_cast<uint32_t>(essi1.getSR()))
-							<< " txWC=" << essi1.getTxWordCount()
-							<< " | ESSI0 TE=" << essi0.hasEnabledTransmitters()
-							<< " RE=" << essi0.hasEnabledReceivers());
-					}
-				}
-
 				// ESSI1 ring routing is handled in real-time via TX callbacks (set in initVoiceExpansion)
 
 				// Feed external audio input to DSP0 (exp1) via ESSI0 RX
@@ -372,7 +346,6 @@ namespace xt
 			outputs[5] += processCount;
 		}
 
-		endProcessAudio();
 	}
 
 	void Hardware::ensureBufferSize(const uint32_t _frames)

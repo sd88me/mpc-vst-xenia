@@ -21,7 +21,7 @@ namespace xt
 	, m_index(_index)
 	, m_name({static_cast<char>('A' + _index)})
 	, m_periphX()
-	, m_memory(g_memoryValidator, g_pMemSize, g_xyMemSize, g_bridgedAddr, m_memoryBuffer)
+	, m_memory(g_memoryValidator, g_pMemSize, g_xyMemSize, g_bridgedAddr)
 	, m_dsp(m_memory, &m_periphX, &m_periphNop)
 	, m_boot(m_dsp)
 	{
@@ -69,11 +69,16 @@ namespace xt
 
 //		getPeriph().disableTimers(true);
 
-		m_periphX.getEssi0().writeEmptyAudioIn(64);
-		m_periphX.getEssi1().writeEmptyAudioIn(64);
+		m_periphX.getEssi0().writeEmptyAudioIn(dsp56k::g_audioStartupFrames);
+		m_periphX.getEssi1().writeEmptyAudioIn(dsp56k::g_audioStartupFrames);
 
 		hdi08().setRXRateLimit(0);
 		hdi08().setTransmitDataAlwaysEmpty(false);
+		const auto notifyUc = [this]{ m_hardware.notifyUcDspProgress(); };
+		hdi08().setWriteTxCallback(notifyUc);
+		hdi08().setReadRxCallback(notifyUc);
+		hdi08().setHostStateChangedCallback(notifyUc);
+		m_dsp.setInterruptIdleCallback(notifyUc);
 
 		m_hdiUC.setRxEmptyCallback([&](const bool needMoreData)
 		{
@@ -96,6 +101,9 @@ namespace xt
 
 	void DSP::exec()
 	{
+#if defined(__linux__)
+		m_workerHandle.store({}, std::memory_order_release);
+#endif
 		m_thread->join();
 		m_thread.reset();
 
@@ -141,6 +149,9 @@ namespace xt
 #endif
 
 		m_thread->setLogToStdout(false);
+#if defined(__linux__)
+		m_workerHandle.store(m_thread->nativeHandle(), std::memory_order_release);
+#endif
 	}
 
 	void DSP::onUCRxEmpty(bool _needMoreData)
@@ -175,9 +186,15 @@ namespace xt
 		m_haveSentTXtoDSP = true;
 //		LOG('[' << m_name << "] toDSP writeRX=" << HEX(_word));
 
-		// this can happen during "Reorganising Memory", DSP must resume to process incoming data
+		// this can happen during "Reorganising Memory", the DSP must run to read incoming data, neither halted nor
+		// waiting for the UC
 		if (hdi08().dataRXFull())
-			m_hardware.resumeDSP();
+		{
+			m_hardware.ucYieldLoop([&]()
+			{
+				return hdi08().dataRXFull();
+			});
+		}
 		hdi08().writeRX(&_word, 1);
 	}
 

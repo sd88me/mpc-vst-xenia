@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -29,6 +30,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -51,7 +53,7 @@ namespace {
 
 constexpr int kRate = 44100, kBlock = 128;
 constexpr int kRingFrames = 16384;               // power of two
-constexpr int kTargetFill = 1024;                // frames the emulator thread keeps queued (~23 ms)
+constexpr int kTargetFill = 1280;                // frames the emulator thread keeps queued (~29 ms)
 constexpr int kBanks = 2, kPerBank = 100, kPatchSlots = 30, kDumpLen = 265;   // kBanks: the ROM's banks A and B (user banks follow)
 constexpr int kBankTiles = 10, kMaxBanks = 64, kMaxPerBank = 256;
 constexpr int kNameOff = 247, kNameLen = 16;     // in a single dump including its sysex header
@@ -61,8 +63,33 @@ constexpr int kDeviceId = 0x7f;                  // omni
 
 using Dump = std::vector<uint8_t>;
 
+std::mutex g_log_mutex;
 FILE *g_log = nullptr;
+unsigned g_log_users = 0;
+
+struct LogSession {
+    LogSession() {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        if (g_log_users++ == 0) {
+            const char *path = getenv("XENIA_LOG");
+            g_log = fopen(path ? path : "/tmp/xenia.log", "a");
+        }
+    }
+
+    LogSession(const LogSession &) = delete;
+    LogSession &operator=(const LogSession &) = delete;
+
+    ~LogSession() {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        if (--g_log_users == 0 && g_log) {
+            fclose(g_log);
+            g_log = nullptr;
+        }
+    }
+};
+
 void xlog(const char *fmt, ...) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
     if (!g_log) return;
     va_list ap;
     va_start(ap, fmt);
@@ -72,35 +99,20 @@ void xlog(const char *fmt, ...) {
     fflush(g_log);
 }
 
-/* CPU ticks used so far by every thread of this process named "DSP" (gearmulator's emulator threads); polled every ~2 s */
-long dsp_thread_ticks() {
-    long total = 0;
-    DIR *d = opendir("/proc/self/task");
-    if (!d) return 0;
-    while (struct dirent *e = readdir(d)) {
-        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-        char path[64], line[512];
-        snprintf(path, sizeof path, "/proc/self/task/%s/comm", e->d_name);
-        FILE *f = fopen(path, "r");
-        if (!f) continue;
-        const bool dsp = fgets(line, sizeof line, f) && strncmp(line, "DSP", 3) == 0;
-        fclose(f);
-        if (!dsp) continue;
-        snprintf(path, sizeof path, "/proc/self/task/%s/stat", e->d_name);
-        f = fopen(path, "r");
-        if (!f) continue;
-        if (fgets(line, sizeof line, f)) {
-            const char *q = strrchr(line, ')');
-            unsigned long ut = 0, st = 0;
-            if (q && sscanf(q + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &ut, &st) == 2) total += (long)(ut + st);
-        }
-        fclose(f);
-    }
-    closedir(d);
-    return total;
+double thread_cpu_seconds(clockid_t clock) {
+    timespec elapsed{};
+    if (clock_gettime(clock, &elapsed) != 0) return -1.0;
+    return elapsed.tv_sec + elapsed.tv_nsec * 1e-9;
 }
 
 enum CmdType : uint8_t { C_MIDI, C_PARAM, C_PRESET, C_PANIC, C_LOADDUMP, C_INIT };
+struct HostTransport {
+    double ppq = 0.0;
+    double bpm = 0.0;
+    uint32_t frame = 0;
+    bool playing = false;
+};
+
 struct Cmd {
     CmdType type = C_MIDI;
     uint8_t m[3] = {0, 0, 0};
@@ -115,6 +127,7 @@ uint8_t checksum(const Dump &d) {     // over the parameter bytes, stored before
 }
 
 struct Inst {
+    LogSession log;
     std::string dir;
     std::thread th;
     std::atomic<bool> stop{false}, ready{false}, failed{false}, names_done{false};
@@ -125,9 +138,20 @@ struct Inst {
     std::atomic<uint32_t> underruns{0}, blocks{0};
     std::atomic<int> dsp_cpu{0};
 
+    // Offline reads publish an end frame. Only the offline caller can wait;
+    // the live consumer continues to drain the ring without taking this lock.
+    std::mutex offline_mutex;
+    std::condition_variable offline_changed;
+    std::atomic<bool> offline_requested{false};
+    bool offline_active = false;
+    uint32_t offline_target = 0;
+
     /* host -> emulator */
     std::mutex qm;
     std::vector<Cmd> q;
+    HostTransport transport;
+    std::atomic<unsigned> sound_gen{0};
+    std::atomic<int> next_midi_bank{-1};                                   // bank select held until a valid program change
 
     /* what the UI reads: the edit buffer's raw parameter bytes, the current sound */
     std::atomic<uint8_t> raw[256];
@@ -208,9 +232,6 @@ synthLib::SMidiEvent param_change(int idx, int raw) {
 }
 
 void tune_thread() {
-    // Gen2 big.LITTLE (Live III: A55 0-3, A76 4-7): the fast cores minus MPC's "Audio Processing" core; 2-3x less CPU than
-    // wandering onto the A55s (measured 2026-11-03, mpc-vst-plugins docs/EMULATOR_PORTS.md). No-op on same-speed CPUs.
-    fastcores::pin_this_thread();
     int nice_val = 5;                      // the emulator thread yields to MPC's own audio and UI threads
     if (const char *e = getenv("XENIA_NICE")) nice_val = atoi(e);
     if (nice_val) setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), nice_val);
@@ -219,7 +240,7 @@ void tune_thread() {
 /* The sound the host last asked for; the dump arrives from the device (or its cache) some blocks later */
 struct Want { bool active = false; int bank = 0, prog = 0; int waited = 0; };
 
-void apply_loaded(Inst *in, const Dump &d, int bank, int prog) {
+void apply_loaded(Inst *in, const Dump &d) {
     Dump e = d;
     e[5] = kEditBuffer;
     e[6] = 0;
@@ -234,7 +255,7 @@ void apply_loaded(Inst *in, const Dump &d, int bank, int prog) {
         snprintf(in->cur_name, sizeof in->cur_name, "%s", nm);
     }
     for (int i = 0; i < XT_NUM_PARAMS; i++) in->raw[g_xt_params[i].idx].store(e[kParamOff + g_xt_params[i].idx]);
-    if (bank >= 0) { in->bank = bank; in->preset = prog; }
+    // The host-side selection may have advanced while this dump was in flight.
     in->bump();
 }
 
@@ -330,7 +351,7 @@ void load_user_banks(Inst *in) {
 int nbanks(const Inst *in) { return kBanks + (int)in->ubanks.size(); }
 int bank_count(const Inst *in, int b) { return b < kBanks ? kPerBank : b < nbanks(in) ? (int)in->ubanks[b - kBanks].sounds.size() : 0; }
 std::string bank_label(const Inst *in, int b) { return b < kBanks ? std::string("BANK ") + (char)('A' + b) : b < nbanks(in) ? in->ubanks[b - kBanks].name : ""; }
-bool sound_known(Inst *in, int b, int q) { return b < kBanks ? in->have[b][q] : q < bank_count(in, b); }   // sm held for ROM banks
+bool sound_known(Inst *in, int b, int q) { return b >= 0 && q >= 0 && q < bank_count(in, b) && (b >= kBanks || in->have[b][q]); }   // sm held for ROM banks
 std::string sound_name(Inst *in, int b, int q) { return b < kBanks ? std::string(in->names[b][q]) : q < bank_count(in, b) ? in->ubanks[b - kBanks].names[q] : ""; }
 
 // "XNN1 <rom hash>\n" then one "<bank> <prog> <name>" line per sound
@@ -394,6 +415,7 @@ void emu_main(Inst *in) {
     const bool names_cached = load_names(in, names_cache, rom_key);
     if (names_cached) xlog("[names] from %s", names_cache.c_str());
 
+    fastcores::Placement placement;
     std::unique_ptr<xt::Device> dev;
     std::unique_ptr<synthLib::Plugin> plugin;
     try {
@@ -405,7 +427,6 @@ void emu_main(Inst *in) {
         if (!dev->isValid()) throw std::runtime_error("the XT firmware did not start");
         dev->setDspClockPercent((uint32_t)in->clock.load());
         plugin.reset(new synthLib::Plugin(dev.get(), [](synthLib::Device *d) { return d; }));
-        plugin->setMidiClockEnabled(false);
         plugin->setHostSamplerate((float)kRate, 0.0f);
         plugin->setBlockSize(kBlock);
     } catch (const std::exception &e) {
@@ -417,9 +438,10 @@ void emu_main(Inst *in) {
         return;
     }
     xlog("[emu] booted");
-    // Gen2: each emulator thread on a core of its own (DSP A, this thread, MC68331). Sharing the fast-core mask, this thread
-    // often waited on the others' core (in MPC 2026-11-03: 9% -> <2% of a core once separate). No-op on same-speed CPUs.
-    if (fastcores::pin_named("DSP A", 0)) { fastcores::pin_named("MC68331", 2); fastcores::pin_this_to(1); xlog("[emu] threads on separate fast cores"); }
+    const auto workers = dev->getWorkerThreads();
+    if (workers.dsp != pthread_t{}) placement.assign(workers.dsp, workers.microcontroller);
+    clockid_t dsp_clock{};
+    const bool has_dsp_clock = workers.dsp != pthread_t{} && pthread_getcpuclockid(workers.dsp, &dsp_clock) == 0;
 
     float outl[kBlock], outr[kBlock];
     synthLib::TAudioInputs inputs = {};
@@ -436,7 +458,7 @@ void emu_main(Inst *in) {
     bool harvest_done = names_cached;
     if (names_cached) in->names_done = true;
     int harvest_passes = 0;
-    long last_ticks = 0;
+    double last_dsp_seconds = has_dsp_clock ? thread_cpu_seconds(dsp_clock) : -1.0;
     auto last_t = std::chrono::steady_clock::now();
     uint32_t block_no = 0;
     // The name scan keeps the XT sending dumps for ~4 s; notes that reach it meanwhile can be lost (silence) or their note off can
@@ -453,12 +475,18 @@ void emu_main(Inst *in) {
         plugin->addMidiEvent(request_single(bank, prog));
     };
 
-    auto produce = [&](bool to_ring) {
+    auto produce = [&](int frames) {
         std::vector<Cmd> cmds;
-        { std::lock_guard<std::mutex> l(in->qm); cmds.swap(in->q); }
+        HostTransport transport;
+        {
+            std::lock_guard<std::mutex> l(in->qm);
+            cmds.swap(in->q);
+            transport = in->transport;
+        }
         for (auto &c : cmds) {
             switch (c.type) {
             case C_MIDI: {
+                if (transport.playing && c.m[0] >= 0xf0) break;
                 synthLib::SMidiEvent e(synthLib::MidiEventSource::Host, c.m[0], c.m[1], c.m[2]);
                 plugin->addMidiEvent(e);
                 if ((c.m[0] & 0xe0) == 0x80) last_note_block = block_no;   // note on / off: the name scan pauses
@@ -480,7 +508,7 @@ void emu_main(Inst *in) {
                 break;
             case C_LOADDUMP:
                 memset(dirty, 0, sizeof dirty);
-                apply_loaded(in, c.dump, -1, 0);
+                apply_loaded(in, c.dump);
                 if (!in->ready.load()) { deferred = c.dump; break; }   // the firmware may not be up yet: sent when it first answers
                 want.active = false;
                 plugin->addMidiEvent(dump_event(c.dump));
@@ -504,7 +532,8 @@ void emu_main(Inst *in) {
             sent++;
         }
         // names of the ROM sounds, a few requests per block until every one is known (current bank first)
-        if (!harvest_done && !want.active && (int64_t)block_no - last_note_block > 690 && (block_no & 3) == 0) {
+        if (!harvest_done && !want.active && !in->offline_requested &&
+            (int64_t)block_no - last_note_block > 690 && (block_no & 3) == 0) {
             while (next_req < kBanks * kPerBank) {
                 const int bank = (first_bank + next_req / kPerBank) % kBanks, prog = next_req % kPerBank;
                 next_req++;
@@ -528,7 +557,12 @@ void emu_main(Inst *in) {
         }
         if (want.active && ++want.waited % 200 == 0) { xlog("[sound] still waiting for %d/%d", want.bank, want.prog); plugin->addMidiEvent(request_single(want.bank, want.prog)); }
 
-        plugin->process(inputs, outputs, kBlock, 120.0f, 0.0f, false, false);
+        // The PPQ value refers to the first frame requested by the host, behind
+        // the block being produced here when there is audio queued in the ring.
+        const uint32_t ahead = in->wr.load(std::memory_order_relaxed) - transport.frame;
+        const double ppq = transport.ppq + ahead * transport.bpm / (60.0 * kRate);
+        plugin->process(inputs, outputs, frames, static_cast<float>(transport.bpm),
+                        ppq, transport.playing, transport.bpm > 0.0);
         block_no++;
 
         midiOut.clear();
@@ -553,7 +587,7 @@ void emu_main(Inst *in) {
                 xlog("[sound] loaded %d/%d \"%s\"", bank, prog, in->names[bank][prog]);
                 if (!deferred.empty()) {                     // a project's sound given before the boot: it wins over the ROM's
                     plugin->addMidiEvent(dump_event(deferred));
-                    apply_loaded(in, deferred, -1, 0);
+                    apply_loaded(in, deferred);
                     deferred.clear();
                 } else {
                     Dump d(sx.begin(), sx.end());
@@ -561,15 +595,14 @@ void emu_main(Inst *in) {
                     d[6] = 0;
                     d[d.size() - 2] = checksum(d);
                     plugin->addMidiEvent(dump_event(d));
-                    apply_loaded(in, d, bank, prog);
+                    apply_loaded(in, d);
                 }
             }
         }
 
-        if (!to_ring) return;
         const float g = in->gain.load() / 100.0f;      // full scale = 1.0; above it passes on, only a runaway value is held at +-8
         uint32_t w = in->wr.load(std::memory_order_relaxed);
-        for (int i = 0; i < kBlock; i++) {
+        for (int i = 0; i < frames; i++) {
             in->ring[(w & (kRingFrames - 1)) * 2] = std::max(-8.0f, std::min(8.0f, outl[i] * g));
             in->ring[(w & (kRingFrames - 1)) * 2 + 1] = std::max(-8.0f, std::min(8.0f, outr[i] * g));
             w++;
@@ -582,14 +615,40 @@ void emu_main(Inst *in) {
     ask_for_sound(in->bank.load() < kBanks ? in->bank.load() : 0, in->bank.load() < kBanks ? in->preset.load() : 0);
     in->set_status("Warming up...");
     // (the first sound's edit buffer must have arrived, or the first notes play the ROM's power-on state: silence)
-    for (int i = 0; (i < kTargetFill / kBlock + 2 || (want.active && i < 4000)) && !in->stop; i++) produce(true);
+    constexpr uint32_t startupFill = kTargetFill + 2 * kBlock;
+    for (unsigned i = 0; (i < startupFill / kBlock || (want.active && i < 4000)) && !in->stop; ++i) {
+        produce(kBlock);
+        const uint32_t written = in->wr.load(std::memory_order_relaxed);
+        if (written > startupFill)
+            in->rd.store(written - startupFill, std::memory_order_relaxed);
+    }
+    placement.finishStartup(workers.microcontroller);
     in->ready = true;
     in->set_status("Ready - ROM loaded");
     xlog("[emu] ready");
 
     while (!in->stop) {
-        const uint32_t fill = in->wr.load(std::memory_order_relaxed) - in->rd.load(std::memory_order_acquire);
-        if (fill >= (uint32_t)kTargetFill || fill + kBlock > (uint32_t)kRingFrames) {
+        const uint32_t consumed = in->rd.load(std::memory_order_acquire);
+        const uint32_t fill = in->wr.load(std::memory_order_relaxed) - consumed;
+        int frames = kBlock;
+        const bool offline = in->offline_requested.load(std::memory_order_acquire);
+        if (offline) {
+            std::unique_lock<std::mutex> lock(in->offline_mutex);
+            if (!in->offline_requested || in->stop) continue;
+            const uint32_t produced = in->wr.load(std::memory_order_relaxed);
+            if (!in->offline_active) {
+                // Discard the live lookahead. New audio begins at the next demand.
+                in->rd.store(produced, std::memory_order_release);
+                in->offline_target = produced;
+                in->offline_active = true;
+                in->offline_changed.notify_all();
+            }
+            in->offline_changed.wait(lock, [&] {
+                return in->stop || !in->offline_active || in->offline_target != produced;
+            });
+            if (in->stop || !in->offline_active) continue;
+            frames = static_cast<int>(std::min<uint32_t>(in->offline_target - produced, kBlock));
+        } else if (fill >= (uint32_t)kTargetFill || fill + kBlock > (uint32_t)kRingFrames) {
             std::this_thread::sleep_for(std::chrono::microseconds(500));
             continue;
         }
@@ -598,15 +657,20 @@ void emu_main(Inst *in) {
             dev->setDspClockPercent((uint32_t)want_clock);
             applied_clock = want_clock;
         }
-        produce(true);
+        produce(frames);
+        if (offline) {
+            std::lock_guard<std::mutex> lock(in->offline_mutex);
+            in->offline_changed.notify_all();
+        }
         in->blocks.fetch_add(1, std::memory_order_relaxed);
 
-        if ((block_no % 690) == 0) {         // ~2 s
+        if (has_dsp_clock && (block_no % 690) == 0) {         // ~2 s in steady playback
             const auto now = std::chrono::steady_clock::now();
-            const long tk = dsp_thread_ticks();
+            const double dsp_seconds = thread_cpu_seconds(dsp_clock);
             const double dt = std::chrono::duration<double>(now - last_t).count();
-            if (dt > 0.1) in->dsp_cpu = (int)((tk - last_ticks) / 100.0 / dt * 100.0);
-            last_ticks = tk;
+            if (last_dsp_seconds >= 0.0 && dsp_seconds >= last_dsp_seconds && dt > 0.1)
+                in->dsp_cpu = static_cast<int>((dsp_seconds - last_dsp_seconds) / dt * 100.0);
+            last_dsp_seconds = dsp_seconds;
             last_t = now;
         }
     }
@@ -618,37 +682,55 @@ void emu_main(Inst *in) {
 /* ------------------------------------------------------------------ the engine interface */
 
 void *eng_create(const char *dir) {
-    if (!g_log) g_log = fopen(getenv("XENIA_LOG") ? getenv("XENIA_LOG") : "/tmp/xenia.log", "a");     // small: boot, sound changes, dumps
-    Inst *in = new Inst();
+    auto in = std::make_unique<Inst>();
     in->dir = dir ? dir : "";
     for (auto &r : in->raw) r.store(0);
     for (int i = 0; i < 4; i++) in->play_sel[i] = g_play_default[i];
     for (int i = 0; i < XT_NUM_PARAMS; i++) in->raw[g_xt_params[i].idx].store((uint8_t)g_xt_params[i].def);
-    load_user_banks(in);
-    in->th = std::thread(emu_main, in);
-    return in;
+    load_user_banks(in.get());
+    in->th = std::thread(emu_main, in.get());
+    return in.release();
 }
 
 void eng_destroy(void *p) {
     Inst *in = (Inst *)p;
     if (!in) return;
-    in->stop = true;
+    {
+        std::lock_guard<std::mutex> lock(in->offline_mutex);
+        in->stop = true;
+        in->offline_changed.notify_all();
+    }
     if (in->th.joinable()) in->th.join();
     delete in;
 }
 
-void select_sound(Inst *in, int bank, int prog);
+void select_sound(Inst *in, int bank, int prog, bool follow_bank_page = false);
 
 void eng_midi(void *p, const uint8_t *msg, int len) {
     Inst *in = (Inst *)p;
-    if (!in || len < 1 || len > 3 || msg[0] < 0x80 || msg[0] >= 0xf0) return;
+    if (!in || !msg || len < 1 || len > 3 || msg[0] < 0x80) return;
+    if (msg[0] >= 0xf0) {
+        using namespace synthLib;
+        const bool songPosition = msg[0] == M_SONGPOSITION && len == 3;
+        const bool realtime = len == 1 && (msg[0] == M_TIMINGCLOCK || msg[0] == M_START ||
+                                          msg[0] == M_CONTINUE || msg[0] == M_STOP);
+        if (!songPosition && !realtime) return;
+    }
     const uint8_t st = msg[0] & 0xf0;
-    if (st == 0xc0 && len >= 2) {                         // program change: a sound of the current bank
-        if (msg[1] < bank_count(in, in->bank.load())) select_sound(in, in->bank.load(), msg[1]);
+    if (st == 0xc0 && len >= 2) {
+        const int pending = in->next_midi_bank.load();
+        const int bank = pending >= 0 ? pending : in->bank.load();
+        if (msg[1] < bank_count(in, bank)) {
+            if (pending >= 0) {
+                int expected = pending;
+                in->next_midi_bank.compare_exchange_strong(expected, -1);
+            }
+            select_sound(in, bank, msg[1], true);
+        }
         return;
     }
-    if (st == 0xb0 && len >= 3 && msg[1] == 0) {          // bank select MSB: bank A / B, takes effect with the next program change
-        if (msg[2] < nbanks(in)) in->bank = msg[2];
+    if (st == 0xb0 && len >= 3 && msg[1] == 0) {          // bank select MSB: ROM and user banks
+        if (msg[2] < nbanks(in)) in->next_midi_bank = msg[2];
         return;
     }
     if (st == 0xb0 && len >= 3 && msg[1] == 32) return;
@@ -673,11 +755,14 @@ int slot_key(const char *key, const char *prefix, int max, bool *on) {
 
 int pages(int count) { return std::max(1, (count + kPatchSlots - 1) / kPatchSlots); }
 
-void select_sound(Inst *in, int bank, int prog) {
+void select_sound(Inst *in, int bank, int prog, bool follow_bank_page) {
+    ++in->sound_gen;
     bank = std::max(0, std::min(nbanks(in) - 1, bank));
     prog = std::max(0, std::min(bank_count(in, bank) - 1, prog));
     in->bank = bank;
     in->preset = prog;
+    in->page = prog / kPatchSlots;
+    if (follow_bank_page) in->bpage = bank / kBankTiles;
     Cmd c;
     if (bank < kBanks) {                    // a ROM sound: the XT sends it, the emulator thread puts it in the edit buffer
         c.type = C_PRESET;
@@ -694,6 +779,8 @@ void select_sound(Inst *in, int bank, int prog) {
 int hexval(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
 
 void restore_state(Inst *in, const char *s) {
+    ++in->sound_gen;
+    in->next_midi_bank = -1;
     auto num = [&](const char *k, int def) {
         const char *q = strstr(s, k);
         return q ? atoi(q + strlen(k)) : def;
@@ -701,6 +788,7 @@ void restore_state(Inst *in, const char *s) {
     in->bank = std::max(0, std::min(nbanks(in) - 1, num("\"bank\":", 0)));
     in->preset = std::max(0, std::min(bank_count(in, in->bank) - 1, num("\"preset\":", 0)));
     in->page = in->preset / kPatchSlots;
+    in->bpage = in->bank / kBankTiles;
     in->gain = std::max(10, std::min(400, num("\"gain\":", 250)));
     in->clock = std::max(10, std::min(100, num("\"clock\":", 100)));
     for (int i = 0; i < 4; i++) {
@@ -732,7 +820,7 @@ void eng_set(void *p, const char *key, const char *val) {
     // bank tiles: tile n of the bank page (ROM A, ROM B, then the user banks); a new bank starts on its first sound
     if ((n = slot_key(key, "bank_slot_", kBankTiles, &on)) && !on) {
         const int b = in->bpage * kBankTiles + n - 1;
-        if (atoi(val) && b < nbanks(in)) { select_sound(in, b, b == in->bank ? in->preset.load() : 0); in->page = in->preset / kPatchSlots; }
+        if (atoi(val) && b < nbanks(in)) select_sound(in, b, b == in->bank ? in->preset.load() : 0);
         return;
     }
     if ((n = slot_key(key, "patch_slot_", kPatchSlots, &on)) && !on) {
@@ -743,10 +831,10 @@ void eng_set(void *p, const char *key, const char *val) {
     if (!strcmp(key, "patch_page_next")) { if (atoi(val) && in->page + 1 < pages(bank_count(in, in->bank))) { in->page++; in->bump(); } return; }
     if (!strcmp(key, "bank_page_prev")) { if (atoi(val) && in->bpage > 0) { in->bpage--; in->bump(); } return; }
     if (!strcmp(key, "bank_page_next")) { if (atoi(val) && (in->bpage + 1) * kBankTiles < nbanks(in)) { in->bpage++; in->bump(); } return; }
-    if (!strcmp(key, "preset")) { select_sound(in, in->bank, atoi(val)); in->page = in->preset / kPatchSlots; return; }
+    if (!strcmp(key, "preset")) { select_sound(in, in->bank, atoi(val)); return; }
     if (!strcmp(key, "bank_index")) {
         const int b = std::max(0, std::min(nbanks(in) - 1, atoi(val)));
-        if (b != in->bank) { select_sound(in, b, std::min(in->preset.load(), bank_count(in, b) - 1)); in->page = in->preset / kPatchSlots; in->bpage = b / kBankTiles; }
+        if (b != in->bank) select_sound(in, b, in->preset.load(), true);
         return;
     }
     // the stepper arrows send these verbs (momentary, 1 on press); step with wrap-around
@@ -754,16 +842,13 @@ void eng_set(void *p, const char *key, const char *val) {
         if (atoi(val)) {
             const int cnt = bank_count(in, in->bank), d = !strcmp(key, "preset_next") ? 1 : cnt - 1;
             select_sound(in, in->bank, (in->preset + d) % cnt);
-            in->page = in->preset / kPatchSlots;
         }
         return;
     }
     if (!strcmp(key, "bank_next") || !strcmp(key, "bank_prev")) {
         if (atoi(val)) {
             const int nb = nbanks(in), b = (in->bank + (!strcmp(key, "bank_next") ? 1 : nb - 1)) % nb;
-            select_sound(in, b, std::min(in->preset.load(), bank_count(in, b) - 1));
-            in->page = in->preset / kPatchSlots;
-            in->bpage = b / kBankTiles;
+            select_sound(in, b, in->preset.load(), true);
         }
         return;
     }
@@ -782,15 +867,14 @@ void eng_set(void *p, const char *key, const char *val) {
                 x ^= x << 13; x ^= x >> 17; x ^= x << 5;
                 seed.store(x);
                 const int r = pick[x % pick.size()];
-                select_sound(in, r / kMaxPerBank, r % kMaxPerBank);
-                in->page = in->preset / kPatchSlots;
-                in->bpage = in->bank / kBankTiles;
+                select_sound(in, r / kMaxPerBank, r % kMaxPerBank, true);
             }
         }
         return;
     }
     if (!strcmp(key, "all_notes_off")) { if (atoi(val)) { Cmd c; c.type = C_PANIC; in->push(std::move(c)); } return; }
-    if (!strcmp(key, "init_patch")) { if (atoi(val)) { Cmd c; c.type = C_INIT; in->push(std::move(c)); } return; }
+    if (!strcmp(key, "reload_patch")) { if (atoi(val)) select_sound(in, in->bank, in->preset); return; }
+    if (!strcmp(key, "init_patch")) { if (atoi(val)) { ++in->sound_gen; Cmd c; c.type = C_INIT; in->push(std::move(c)); } return; }
     if (!strcmp(key, "dsp_clock")) { in->clock = std::max(10, std::min(100, atoi(val))); return; }
     if (!strcmp(key, "gain")) { in->gain = std::max(10, std::min(400, atoi(val))); return; }
     if (!strcmp(key, "state")) { restore_state(in, val); return; }
@@ -873,20 +957,27 @@ int eng_get(void *p, const char *key, char *buf, int n) {
     if (!strcmp(key, "ready")) return put(buf, n, "%d", in->ready.load() ? 1 : 0);
     if (!strcmp(key, "names_done")) return put(buf, n, "%d", in->names_done.load() ? 1 : 0);
     if (!strcmp(key, "display_rev")) return put(buf, n, "%u", in->rev.load());
+    if (!strcmp(key, "sound_gen")) return put(buf, n, "%u", in->sound_gen.load());
     if (!strcmp(key, "state")) {
         std::lock_guard<std::mutex> l(in->sm);
-        int off = put(buf, n, "{\"state_version\":1,\"bank\":%d,\"preset\":%d,\"gain\":%d,\"clock\":%d,\"p1\":%d,\"p2\":%d,\"p3\":%d,\"p4\":%d", in->bank.load(), in->preset.load(),
-                      in->gain.load(), in->clock.load(), in->play_sel[0].load(), in->play_sel[1].load(), in->play_sel[2].load(), in->play_sel[3].load());
-        if (in->ready && in->cur.size() == (size_t)kDumpLen && off + 540 < n) {
+        int off = snprintf(buf, n, "{\"state_version\":1,\"bank\":%d,\"preset\":%d,\"gain\":%d,\"clock\":%d,\"p1\":%d,\"p2\":%d,\"p3\":%d,\"p4\":%d", in->bank.load(), in->preset.load(),
+                           in->gain.load(), in->clock.load(), in->play_sel[0].load(), in->play_sel[1].load(), in->play_sel[2].load(), in->play_sel[3].load());
+        if (off < 0 || off > n - 2) return -1;
+        constexpr char singlePrefix[] = ",\"single\":\"";
+        constexpr int prefixLength = sizeof singlePrefix - 1;
+        constexpr int singleSpace = prefixLength + 2 * kDumpLen + 3;   // closing quote, brace and NUL
+        if (in->ready && in->cur.size() == (size_t)kDumpLen && n - off >= singleSpace) {
             Dump d = in->cur;
             for (int i = 0; i < XT_NUM_PARAMS; i++) d[kParamOff + g_xt_params[i].idx] = in->raw[g_xt_params[i].idx].load();
             d[d.size() - 2] = checksum(d);
-            off += put(buf + off, n - off, ",\"single\":\"");
+            memcpy(buf + off, singlePrefix, prefixLength);
+            off += prefixLength;
             static const char hx[] = "0123456789abcdef";
             for (uint8_t b : d) { buf[off++] = hx[b >> 4]; buf[off++] = hx[b & 15]; }
-            buf[off] = 0;
+            buf[off++] = '"';
         }
-        off += put(buf + off, n - off, "}");
+        buf[off++] = '}';
+        buf[off] = 0;
         return off;
     }
     auto it = xt_index().find(key);
@@ -925,9 +1016,54 @@ void eng_render(void *p, int16_t *out, int frames) {
     }
 }
 
-const mpc_engine_t engine = {eng_create, eng_destroy, eng_midi, eng_set, eng_get, eng_render, nullptr, nullptr};
+void eng_song_pos(void *p, double ppq, double bpm, int playing, int /*frames*/) {
+    auto* in = static_cast<Inst*>(p);
+    if (!in) return;
+    const bool valid = ppq >= 0.0 && std::isfinite(ppq) && bpm >= 1.0 && bpm <= 1000.0;
+    std::lock_guard<std::mutex> lock(in->qm);
+    in->transport = {valid ? ppq : 0.0, valid ? bpm : 0.0,
+                     in->rd.load(std::memory_order_relaxed), valid && playing != 0};
+}
+
+const mpc_engine_t engine = {eng_create, eng_destroy, eng_midi, eng_set, eng_get, eng_render, nullptr, eng_song_pos};
 
 }  // namespace
 
 extern "C" const mpc_engine_t *mpc_engine(void) { return &engine; }
 extern "C" void xenia_render_float(void *p, float *out, int frames) { render_float((Inst *)p, out, frames); }
+
+extern "C" bool xenia_begin_offline(void *p) {
+    auto* in = static_cast<Inst*>(p);
+    if (!in->ready.load(std::memory_order_acquire)) return false;
+    std::unique_lock<std::mutex> lock(in->offline_mutex);
+    in->offline_requested.store(true, std::memory_order_release);
+    in->offline_changed.wait_for(lock, std::chrono::milliseconds(250), [&] {
+        return in->offline_active || in->stop;
+    });
+    if (!in->offline_active) in->offline_requested.store(false, std::memory_order_release);
+    return in->offline_active;
+}
+
+extern "C" void xenia_end_offline(void *p) {
+    auto* in = static_cast<Inst*>(p);
+    std::lock_guard<std::mutex> lock(in->offline_mutex);
+    in->offline_requested.store(false, std::memory_order_release);
+    in->offline_active = false;
+    in->offline_changed.notify_all();
+}
+
+extern "C" void xenia_render_offline(void *p, float *out, int frames) {
+    auto* in = static_cast<Inst*>(p);
+    {
+        std::unique_lock<std::mutex> lock(in->offline_mutex);
+        if (in->offline_active) {
+            const uint32_t rd = in->rd.load(std::memory_order_relaxed);
+            in->offline_target = rd + static_cast<uint32_t>(frames);
+            in->offline_changed.notify_all();
+            in->offline_changed.wait_for(lock, std::chrono::milliseconds(250), [&] {
+                return !in->offline_active || in->stop || in->wr.load(std::memory_order_acquire) - rd >= static_cast<uint32_t>(frames);
+            });
+        }
+    }
+    render_float(in, out, frames);
+}

@@ -32,5 +32,19 @@
     "firmware": "MPC OS 3.10.1",
     "date": "2026-11-15",
     "note": "Tested as the beta build (Xenia 2 Beta): the new PLAY page, the dial, LCD source pick-lists, bigger Play knobs, the +FAV keyboard, both skins, knobs at 0. Not tried on the device: save/reload, the install.sh upgrade."
+  },
+  {
+    "version": "1.1.1",
+    "device": "MPC One Gen 2",
+    "firmware": "MPC OS 3.10.1.12",
+    "date": "2026-12-04",
+    "note": "The final SDK ZIP passed Bounce to Audio Track at 44.1 kHz with recorded cutoff automation, cancellation, live recovery and solo clip replay after reopening. In the earlier isolated XenP beta of the candidate code, zero dropouts were reported on both tracks during 181 seconds of looped project playback. The ARM64 harness reported zero new dropouts in 180 seconds at 48 kHz with the reference project loaded. See docs/gearmulator-2.2.28.md and docs/cpu-benchmark.md."
+  },
+  {
+    "version": "1.2.0",
+    "device": "MPC One Gen 2",
+    "firmware": "MPC OS 3.10.1.12",
+    "date": "2026-12-05",
+    "note": "The candidate SDK ZIP passed two physical pad recalls, the cutoff Q-Link, project reopen and automated Arranger bounce at 44.1 kHz with solo replay after reopening. Four tracks played and retained a mixer edit after reopening, with a Low Memory warning at 88%. Three isolated four-instance cold starts recorded zero dropouts and zero missed callbacks. See docs/tests/2026-12-05-xenia-1.2.0.md."
   }
 ]

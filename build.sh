@@ -2,8 +2,8 @@
 # Build Xenia. The engine (gearmulator's Microwave XT emulation + src/dsp glue) is built with CMake into one static archive,
 # vst/build/engine/libxenia_all.a, which vst/vst.json links into the plugin through tools/build_port.sh.
 #   ./build.sh engine [x86|aarch64]   just the archive for that architecture (default aarch64, cross-compiled in Docker)
-#   ./build.sh test                   x86 engine + the offline host test (tools/test_port.sh, ASan/UBSan)
-#   ./build.sh [all]                  aarch64 engine + skin + xenia.so in vst/build/aarch64/ (Gen2)
+#   ./build.sh [all|test|beta]        MPC Plugin SDK build or host tests (see build-sdk.sh)
+#   ./build.sh legacy[-test]         historical VST2 wrapper build or host test
 # MPC_VST: checkout of mpc-vst-plugins (default ~/mpc-vst-plugins).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -41,7 +41,8 @@ engine() {
 
 case "${1:-all}" in
   engine) engine "${2:-aarch64}" ;;
-  test)   python3 tools/gen_params.py; python3 tools/make_skin.py; engine x86; "$MPC_VST/tools/test_port.sh" vst/vst.json ;;
-  all)    python3 tools/gen_params.py; python3 tools/make_skin.py; engine aarch64; "$MPC_VST/tools/build_port.sh" vst/vst.json aarch64 ;;
-  *) sed -n 2,9p "$0"; exit 1 ;;
+  all|test|beta) exec ./build-sdk.sh "$@" ;;
+  legacy-test) python3 tools/gen_params.py; python3 tools/make_skin.py; engine x86; "$MPC_VST/tools/test_port.sh" vst/vst.json ;;
+  legacy)      python3 tools/gen_params.py; python3 tools/make_skin.py; engine aarch64; "$MPC_VST/tools/build_port.sh" vst/vst.json aarch64 ;;
+  *) sed -n 2,8p "$0"; exit 1 ;;
 esac

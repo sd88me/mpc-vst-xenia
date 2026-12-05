@@ -1,40 +1,114 @@
 #include "wDevice.h"
 
-#include "dsp56kEmu/esaiclock.h"
+#include "wMidiTypes.h"
 
 namespace wLib
 {
-	Device::Device(const synthLib::DeviceCreateParams& _params): synthLib::Device(_params), m_midiOutParser(synthLib::MidiEventSource::Device)
+	namespace
+	{
+		// commands 00 to 0f ask for a dump, which has the command plus 10
+		constexpr uint8_t g_dumpCommand = 0x10;
+		constexpr uint8_t g_multiRequest = 0x01;
+
+		bool isDumpRequest(const SysEx& _sysex)
+		{
+			return _sysex.size() > IdxCommand + 1 && _sysex.front() == 0xf0 && _sysex.back() == 0xf7 &&
+				_sysex[IdxIdWaldorf] == IdWaldorf && _sysex[IdxCommand] < g_dumpCommand;
+		}
+	}
+
+	Device::Device(const synthLib::DeviceCreateParams& _params) : DspClockDevice(_params)
 	{
 	}
 
-	bool Device::setDspClockPercent(const uint32_t _percent)
+	void Device::getDspClocks(std::vector<dsp56k::EsxiClock*>& _clocks) const
 	{
-		auto* c = getDspEsxiClock();
-		if(!c)
-			return false;
-		return c->setSpeedPercent(_percent);
+		if(auto* c = getDspEsxiClock())
+			_clocks.push_back(c);
 	}
 
-	uint32_t Device::getDspClockPercent() const
+	void Device::readMidiOut(std::vector<synthLib::SMidiEvent>& _midiOut)
 	{
-		const auto* c = getDspEsxiClock();
-		if(!c)
-			return 0;
-		return c->getSpeedPercent();
+		receiveMidiBytes(m_midiOutBytes);
+		parseMidiOutBytes(_midiOut);
+
+		// By index up to the current end: the responses are appended to the same vector, which can reallocate
+		Responses responses;
+
+		const auto count = _midiOut.size();
+
+		for (size_t i = 0; i < count; ++i)
+		{
+			responses.clear();
+			stateReceive(responses, _midiOut[i], State::Origin::Device);
+
+			for (auto& response : responses)
+			{
+				auto& r = _midiOut.emplace_back(synthLib::MidiEventSource::Device);
+				std::swap(response, r.sysex);
+			}
+		}
+
+		if(!m_customSysexOut.empty())
+		{
+			_midiOut.insert(_midiOut.begin(), m_customSysexOut.begin(), m_customSysexOut.end());
+			m_customSysexOut.clear();
+		}
 	}
 
-	uint64_t Device::getDspClockHz() const
+	bool Device::sendMidi(const synthLib::SMidiEvent& _ev, std::vector<synthLib::SMidiEvent>& _response)
 	{
-		const auto* c = getDspEsxiClock();
-		if(!c)
-			return false;
-		return c->getSpeedInHz();
+		if (m_frontPanel.receive(_ev.sysex))
+			return true;
+
+		Responses responses;
+
+		const auto res = stateReceive(responses, _ev, State::Origin::External);
+
+		for (auto& response : responses)
+		{
+			auto& r = _response.emplace_back(synthLib::MidiEventSource::Device);
+			std::swap(response, r.sysex);
+		}
+
+		// the cache could not answer, the firmware does
+		if (responses.empty() && isDumpRequest(_ev.sysex))
+			expectDump(_ev.source, _ev.sysex);
+
+		// do not forward to device if our cache was able to reply. It might have sent something to the device already on its own if a cache miss occured
+		if(res)
+			return true;
+
+		if(_ev.sysex.empty())
+		{
+			auto e = _ev;
+			stampOffset(e);
+			sendMidiToSynth(e);
+		}
+		else
+		{
+			sendMidiToSynth(_ev);
+		}
+
+		return true;
 	}
 
-	void Device::process(const synthLib::TAudioInputs& _inputs, const synthLib::TAudioOutputs& _outputs, const size_t _size, const std::vector<synthLib::SMidiEvent>& _midiIn, std::vector<synthLib::SMidiEvent>& _midiOut)
+	void Device::expectDump(const synthLib::MidiEventSource _requester, const SysEx& _request)
 	{
-		synthLib::Device::process(_inputs, _outputs, _size, _midiIn, _midiOut);
-		m_numSamplesProcessed += static_cast<uint32_t>(_size);
+		const auto command = _request[IdxCommand];
+
+		// the dump has the buffer and location of the request, if it names them. There is one multi edit buffer, the
+		// location in its dump is not always that of the request.
+		// ponytail: a request for a whole bank (buffer 10) gets dumps with the bank's own buffer, which match nothing and
+		// go out as before. Only a librarian on a port asks for one, the editor never does
+		std::optional<uint8_t> buffer;
+		std::optional<uint8_t> location;
+
+		if (_request.size() > IdxBuffer + 1)
+			buffer = _request[IdxBuffer];
+		if (_request.size() > IdxLocation + 1 && command != g_multiRequest)
+			location = _request[IdxLocation];
+
+		expectReply(_requester, synthLib::expectBytes(getDumpHeader(_request[IdxIdMachine], static_cast<uint8_t>(command + g_dumpCommand), buffer, location)));
 	}
 }

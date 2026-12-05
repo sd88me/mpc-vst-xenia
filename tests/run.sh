@@ -3,13 +3,15 @@
 # real time. Must print OK. XENIA_ROMS: a folder with your Microwave XT/II ROM (default ./roms). XENIA_NAME: the build's name (beta tests).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SDK="${MPC_SDK:-$HOME/mpc-plugin-builder-sdk}"
-[ -f "$SDK/framework/mpc_plugin.h" ] || [ -n "${MPC_SDK:-}" ] || SDK="$HOME/mpc-310-private/mpc-plugin-builder-sdk"   # its older place
+source scripts/sdk-env.sh
 MV="${MPC_VST:-$HOME/mpc-vst-plugins}"
-ROMS="$(cd "${XENIA_ROMS:-roms}" && pwd)"
+MV="$(cd -- "$MV" && pwd)"
+ROMS="${XENIA_ROMS:-roms}"
+[ -d "$ROMS" ] || { echo "Missing ROM folder: $ROMS (set XENIA_ROMS)" >&2; exit 1; }
+ROMS="$(cd -- "$ROMS" && pwd)"
 python3 tools/gen_sdk_params.py >/dev/null
 # A project chunk saved by the released 0.1.2 build, made from that build's own code and your ROM (not committed: it holds a ROM sound).
-[ -f tests/data/legacy-0.1.2.chunk ] || XENIA_ROMS="$ROMS" tests/make_legacy_chunk.sh >/dev/null 2>&1
+[ -f tests/data/legacy-0.1.2.chunk ] || MPC_VST="$MV" XENIA_ROMS="$ROMS" tests/make_legacy_chunk.sh
 # the engine (unsanitised, Release) for x86, in its own build dir: vst/build/engine/ holds the aarch64 archive
 cmake -S . -B build/x86 -G Ninja -DCMAKE_BUILD_TYPE=Release -DMPC_VST="$MV" >/dev/null
 cmake --build build/x86 --target xenia_dsp -j"$(nproc)" > build/engine-x86.log 2>&1 || { grep -E "error" build/engine-x86.log | head -20; exit 1; }

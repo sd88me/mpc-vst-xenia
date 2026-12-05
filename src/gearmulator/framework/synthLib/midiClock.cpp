@@ -18,10 +18,14 @@ namespace synthLib
 {
 	static constexpr double ClockTicksPerQuarter = 24.0;
 
-	void MidiClock::process(const float _bpm, const float _ppqPos, const bool _isPlaying, const size_t _sampleCount)
+	void MidiClock::process(const float _bpm, const double _ppqPos, const bool _isPlaying, const size_t _sampleCount)
 	{
-		if(_bpm < 1.0f)
+		if(!_isPlaying || _bpm < 1.0f)
+		{
+			if(m_isPlaying)
+				stop();
 			return;
+		}
 
 		const double quartersPerSecond = _bpm / 60.0;
 		const double clockTicksPerSecond = ClockTicksPerQuarter * quartersPerSecond;
@@ -30,45 +34,33 @@ namespace synthLib
 
 		const double clocksPerSample = clockTicksPerSecond * hostSamplerateInv;
 
-		if(_isPlaying && !m_isPlaying)
-		{
+		if(!m_isPlaying)
 			start(_ppqPos);
-		}
-		else if(m_isPlaying && !_isPlaying)
-		{
-			LOGMC("Stop at ppqPos=" << _ppqPos);
-			stop();
-		}
 
 		for(uint32_t i=0; i<static_cast<uint32_t>(_sampleCount); ++i)
 		{
+			if(m_clockTickPos >= 0.0)
+			{
+				m_clockTickPos -= 1.0;
+				SMidiEvent evClock(MidiEventSource::Internal);
+				evClock.a = M_TIMINGCLOCK;
+				evClock.offset = i;
+				m_plugin.insertMidiEvent(evClock);
+			}
 			m_clockTickPos += clocksPerSample;
-
-			if (m_clockTickPos < 0.0f)
-				continue;
-
-			m_clockTickPos -= 1.0;
-
-			LOGMC("insert tick at " << i);
-
-			SMidiEvent evClock(MidiEventSource::Internal);
-			evClock.a = M_TIMINGCLOCK;
-			evClock.offset = i;
-			m_plugin.insertMidiEvent(evClock);
 		}
 	}
 
 	void MidiClock::restart()
 	{
-		stop();
+		if(m_isPlaying)
+			stop();
 	}
 
-	void MidiClock::start(const float _ppqPos)
+	void MidiClock::start(const double _ppqPos)
 	{
-		const double ppqPos = _ppqPos;
-		const auto quarterPos = (ppqPos - std::floor(ppqPos + 1.0));
-
-		m_clockTickPos = quarterPos * (ClockTicksPerQuarter);
+		const double ticks = _ppqPos * ClockTicksPerQuarter;
+		m_clockTickPos = ticks - std::ceil(ticks);
 
 		m_isPlaying = true;
 

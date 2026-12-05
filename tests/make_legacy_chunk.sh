@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 MV="${MPC_VST:-$HOME/mpc-vst-plugins}"
 ROMS="$(cd "${XENIA_ROMS:-roms}" && pwd)"
 W=build/legacy; rm -rf "$W"; mkdir -p "$W/src" "$W/plug/xenia"
+mkdir -p tests/data
 git archive v0.1.2 | tar -x -C "$W/src"
 ln -s "$ROMS" "$W/plug/xenia/roms"
 ( cd "$W/src" && python3 "$MV/tools/gen_vst.py" vst/vst.json --params-h >/dev/null )

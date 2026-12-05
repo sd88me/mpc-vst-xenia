@@ -501,8 +501,11 @@ static const PSpec g_pspecs[] = {
     {"kb_shift", "Key Shift", 0.0f, 1.0f, 0.0f, 4609, nullptr, 0, -1, 0.0f},
     {"kb_cancel", "Key Cancel", 0.0f, 1.0f, 0.0f, 4609, nullptr, 0, -1, 0.0f},
     {"kb_save", "Key Save", 0.0f, 1.0f, 0.0f, 4609, nullptr, 0, -1, 0.0f},
+    {"reload_patch", "RELOAD", 0.0f, 1.0f, 0.0f, 4609, nullptr, 0, -1, 0.0f},
+    {"pad_fav_bank", "Pad Favourites", 0.0f, 4.0f, 0.0f, 4608, nullptr, 0, -1, 0.0f},
 };
-static const int kNumParams = 391;
+static const int kNumParams = 393;
+static const int kPadFavBank = 392;
 static const int kNumEngineParams = 253;   // 0 .. this - 1 are the engine's keys
 static const int kUiParam = 253;            // ui_open: 0 closed, k + 1 = pick-list of g_popups[k]
 static const int kNumPopups = 79;
@@ -510,5 +513,6 @@ static const int kFavAdd = 332, kFavDel = 333, kRandom = 334, kFavSlots = 64;
 static const int kSkin = 346;               // the skin switch (kLocal, global)
 static const int kFavName = 347, kKbOpen = 348, kKbFirst = 349, kKbCount = 42;
 static const char kKbChars[] = "1234567890QWERTYUIOPASDFGHJKLZXCVBNM-";   // the character keys from kKbFirst, then space, delete, shift, cancel, save
-static const int kFavNameMax = 16;
+static const int kFavNameMax = 20;
+static const int kReload = 391;
 static const int kFirstAppended = 332;     // engine keys appended after the released table follow the favourite keys

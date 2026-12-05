@@ -11,6 +11,9 @@ extern "C" {
 #include <cstring>
 #include <string>
 #include <thread>
+#ifdef __linux__
+#include <filesystem>
+#endif
 
 static int fails = 0;
 #define CHECK(c, ...) do { if (c) printf("ok   " __VA_ARGS__); else { printf("FAIL " __VA_ARGS__); fails++; } printf("\n"); } while (0)
@@ -63,8 +66,43 @@ static bool wait_ready(const mpc_engine_t *e, void *i, int seconds)
     return false;
 }
 
+#ifdef __linux__
+static int test_log_lifetime(const char *dir)
+{
+    namespace fs = std::filesystem;
+    const char *log = std::getenv("XENIA_LOG");
+    if (!log || !fs::path(log).is_absolute()) {
+        std::fprintf(stderr, "Set XENIA_LOG to an absolute path for this test.\n");
+        return 2;
+    }
+    const auto count_log_fds = [log] {
+        int count = 0;
+        for (const auto &fd : fs::directory_iterator("/proc/self/fd")) {
+            std::error_code error;
+            if (fs::read_symlink(fd, error) == log) ++count;
+        }
+        return count;
+    };
+    const auto *engine = mpc_engine();
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        CHECK(count_log_fds() == 0, "no log before either instance");
+        void *first = engine->create(dir);
+        void *second = engine->create(dir);
+        CHECK(count_log_fds() == 1, "two instances share one log descriptor");
+        engine->destroy(cycle % 2 == 0 ? first : second);
+        CHECK(count_log_fds() == 1, "the surviving instance retains its log descriptor");
+        engine->destroy(cycle % 2 == 0 ? second : first);
+        CHECK(count_log_fds() == 0, "the last instance closes the log descriptor");
+    }
+    return fails ? 1 : 0;
+}
+#endif
+
 int main(int argc, char **argv)
 {
+#ifdef __linux__
+    if (argc == 3 && !std::strcmp(argv[1], "--log-lifetime")) return test_log_lifetime(argv[2]);
+#endif
     if (argc < 2) { fprintf(stderr, "usage: %s <data dir> [seconds]\n", argv[0]); return 2; }
     const double secs = argc > 2 ? atof(argv[2]) : 1.5;
     const mpc_engine_t *e = mpc_engine();
@@ -147,8 +185,22 @@ int main(int argc, char **argv)
     render_rms(e, i, 0.5);
     CHECK(get(e, i, "bank_index") == "1", "bank_index 1 -> \"%s\" / \"%s\"", get(e, i, "bank_name").c_str(), get(e, i, "preset_name").c_str());
 
-    // program change from MIDI
+    // Bank Select stays pending until a Program Change can select a sound in that bank.
+    uint8_t select_a[3] = {0xb0, 0, 0};
+    uint8_t invalid_pc[2] = {0xc0, 110};
+    e->midi(i, select_a, 3);
+    CHECK(get(e, i, "bank_index") == "1", "MIDI Bank Select alone leaves bank B selected");
+    e->midi(i, invalid_pc, 2);
+    CHECK(get(e, i, "bank_index") == "1" && get(e, i, "preset") == "17", "an out-of-range MIDI program leaves the sound selected");
+    uint8_t high_pc[2] = {0xc0, 75};
+    e->midi(i, high_pc, 2);
+    CHECK(get(e, i, "bank_index") == "0" && get(e, i, "preset") == "75" &&
+          get(e, i, "patch_page_text") == "PAGE 3 / 4" && get(e, i, "patch_slot_16_on") == "1",
+          "MIDI Program Change applies the pending bank and moves to the selected tile");
+    render_rms(e, i, 0.5);
+    uint8_t select_b[3] = {0xb0, 0, 1};
     uint8_t pc[2] = {0xc0, 5};
+    e->midi(i, select_b, 3);
     e->midi(i, pc, 2);
     render_rms(e, i, 0.5);
     CHECK(get(e, i, "preset") == "5", "program change 5 -> preset %s \"%s\"", get(e, i, "preset").c_str(), get(e, i, "preset_name").c_str());
@@ -228,6 +280,21 @@ int main(int argc, char **argv)
     const std::string res0 = get(e, i, "F1Resonance"), bank0 = get(e, i, "bank_index"), pre0 = get(e, i, "preset");
     std::string st = get(e, i, "state");
     CHECK(!st.empty() && st.size() < 8000, "state %zu bytes (wrapper buffer 8192)", st.size());
+    const size_t single = st.find(",\"single\":\"");
+    const bool complete = single != std::string::npos && st.size() == single + 11 + 530 + 2 &&
+                          st.compare(st.size() - 2, 2, "\"}") == 0;
+    CHECK(complete, "state closes the single-dump string and the JSON object");
+    if (complete) {
+        std::string exact(st.size() + 1, '\0');
+        const int length = e->get_param(i, "state", exact.data(), (int)exact.size());
+        CHECK(length == (int)st.size() && exact.compare(0, st.size(), st) == 0 && exact.back() == '\0',
+              "state fits an exact-size buffer");
+        std::string shortBuffer(st.size(), 'x');
+        const int shortLength = e->get_param(i, "state", shortBuffer.data(), (int)shortBuffer.size() - 1);
+        CHECK(shortLength == (int)single + 1 && shortBuffer.compare(0, single + 1, st.substr(0, single) + "}") == 0 &&
+              shortBuffer[shortLength] == '\0' && shortBuffer.back() == 'x', "short state buffer gets a valid header only");
+        st.erase(st.size() - 2, 1);   // older Xenia builds omitted the closing quote of the dump
+    }
     e->destroy(i);
     i = e->create(argv[1]);
     e->set_param(i, "state", st.c_str());      // while booting
