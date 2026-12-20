@@ -32,5 +32,12 @@
     "firmware": "MPC OS 3.10.1",
     "date": "2026-11-15",
     "note": "Tested as the beta build (Xenia 2 Beta): the new PLAY page, the dial, LCD source pick-lists, bigger Play knobs, the +FAV keyboard, both skins, knobs at 0. Not tried on the device: save/reload, the install.sh upgrade."
+  },
+  {
+    "version": "1.1.1",
+    "device": "MPC Live III (Gen2)",
+    "firmware": "MPC OS 3.10.1",
+    "date": "2026-12-20",
+    "note": "Icon-only release (Sounds mode tile and Track Edit icon): same plugin files as 1.1.0, tested on this device on 2026-11-15."
   }
 ]
