@@ -26,6 +26,13 @@ pf="$(mktemp -d)"; trap 'rm -rf "$pf"' EXIT
 mkdir -p "$pf/xenia"; cp -r "$ROMS" "$pf/xenia/roms"; cp plugin.json "$pf/"
 # user banks (XT single dumps in .syx / .mid), not committed: XENIA_BANKS (default tests/data/banks)
 [ -d "${XENIA_BANKS:-tests/data/banks}" ] && cp -r "${XENIA_BANKS:-tests/data/banks}" "$pf/xenia/banks"
+# bounce / export: the same notes live, offline (level 4) and as an accelerated bounce (level 0) must start at the same places.
+# Built without the sanitisers: it times the calls.
+B_="-O2 -std=c++17 -pthread -I$SDK/framework -I$MV/wrapper -Isrc"
+g++ $B_ -c src/XeniaPlugin.cpp -o "$T/plugin-fast.o"
+g++ $B_ -o "$T/bouncetest" tests/bounce_test.cpp "$T/plugin-fast.o" -Wl,--start-group $libs -Wl,--end-group -ldl -lm
+MPC_PLUGIN_FOLDER="$pf" "$T/bouncetest" > "$T/bounce.log" 2>&1 || { grep -E "^(TAKE|LIVE|FAIL)" "$T/bounce.log"; echo "FAILED: bounce_test"; exit 1; }
+grep -E "^(TAKE|LIVE|OK)" "$T/bounce.log"
 set +e
 MPC_PLUGIN_FOLDER="$pf" ASAN_OPTIONS=detect_leaks=1 "$T/xeniatest" tests/data/legacy-0.1.2.chunk > "$T/log.txt" 2>&1
 st=$?

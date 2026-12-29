@@ -10,15 +10,18 @@
  * ROM: <data_dir>/roms/ (scanned by xt::RomLoader: a 256 kB `.bin` full ROM, two 128 kB halves, or an OS update `.mid`).
  * None ships with the plugin. */
 #include "fast_cores.h"
+#include "xenia_audio.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <dirent.h>
 #include <exception>
 #include <stdexcept>
@@ -114,6 +117,19 @@ uint8_t checksum(const Dump &d) {     // over the parameter bytes, stored before
     return c & 0x7f;
 }
 
+/* Offline render (bounce / export): the host calls faster than real time, so the emulator renders on demand and the audio thread
+ * waits for it. MIDI is placed on the ring's sample clock, kTargetFill frames ahead, the same delay as live playback. */
+struct BounceEvent { uint32_t frame; Cmd cmd; };
+struct Bounce {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::atomic<bool> active{false}, resetNotes{false};
+    bool parked = false;                  // the emulator thread has left the live loop
+    uint32_t until = 0, blockStart = 0;
+    double fraction = 0;
+    std::deque<BounceEvent> events;
+};
+
 struct Inst {
     std::string dir;
     std::thread th;
@@ -128,6 +144,7 @@ struct Inst {
     /* host -> emulator */
     std::mutex qm;
     std::vector<Cmd> q;
+    Bounce bounce;
 
     /* what the UI reads: the edit buffer's raw parameter bytes, the current sound */
     std::atomic<uint8_t> raw[256];
@@ -453,9 +470,13 @@ void emu_main(Inst *in) {
         plugin->addMidiEvent(request_single(bank, prog));
     };
 
-    auto produce = [&](bool to_ring) {
+    auto produce = [&](bool to_ring, const std::vector<BounceEvent> *timed = nullptr) {
         std::vector<Cmd> cmds;
         { std::lock_guard<std::mutex> l(in->qm); cmds.swap(in->q); }
+        if (in->bounce.resetNotes.exchange(false))       // a take ended: nothing of it may keep sounding
+            for (uint8_t cc : {64, 123, 120})
+                for (uint8_t ch = 0; ch < 16; ch++)
+                    plugin->addMidiEvent(synthLib::SMidiEvent(synthLib::MidiEventSource::Host, (uint8_t)(0xb0 | ch), cc, 0));
         for (auto &c : cmds) {
             switch (c.type) {
             case C_MIDI: {
@@ -495,6 +516,13 @@ void emu_main(Inst *in) {
                 break;
             }
         }
+        if (timed)
+            for (const auto &t : *timed) {
+                synthLib::SMidiEvent ev(synthLib::MidiEventSource::Host, t.cmd.m[0], t.cmd.m[1], t.cmd.m[2]);
+                ev.offset = (uint32_t)std::max(0, (int32_t)(t.frame - in->wr.load(std::memory_order_relaxed)));
+                plugin->addMidiEvent(ev);
+                if ((t.cmd.m[0] & 0xe0) == 0x80) last_note_block = block_no;
+            }
         // parameter writes, coalesced: the XT's MIDI input is a 31250 baud UART, so a sweep must not queue hundreds of messages
         int sent = 0;
         for (int i = 0; i < 256 && sent < 6; i++) {
@@ -587,7 +615,35 @@ void emu_main(Inst *in) {
     in->set_status("Ready - ROM loaded");
     xlog("[emu] ready");
 
+    auto &bounce = in->bounce;
+    std::vector<BounceEvent> timed;
     while (!in->stop) {
+        if (bounce.active.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lock(bounce.mutex);
+            if (!bounce.parked) {
+                lock.unlock();
+                // let what is already queued (a sound dump, parameters) reach the XT before the take's sample clock starts
+                for (int i = 0; i < 32 && !in->stop && bounce.active; i++) produce(false);
+                lock.lock();
+                bounce.parked = true;
+                bounce.changed.notify_all();
+            }
+            bounce.changed.wait(lock, [&] {
+                return in->stop || !bounce.active || !bounce.parked || (int32_t)(bounce.until - in->wr.load()) > 0;
+            });
+            if (in->stop || !bounce.active || !bounce.parked) continue;
+            const uint32_t start = in->wr.load();
+            timed.clear();
+            while (!bounce.events.empty() && (int32_t)(bounce.events.front().frame - start) < kBlock) {
+                timed.push_back(std::move(bounce.events.front()));
+                bounce.events.pop_front();
+            }
+            lock.unlock();
+            produce(true, &timed);
+            lock.lock();
+            bounce.changed.notify_all();
+            continue;
+        }
         const uint32_t fill = in->wr.load(std::memory_order_relaxed) - in->rd.load(std::memory_order_acquire);
         if (fill >= (uint32_t)kTargetFill || fill + kBlock > (uint32_t)kRingFrames) {
             std::this_thread::sleep_for(std::chrono::microseconds(500));
@@ -632,7 +688,11 @@ void *eng_create(const char *dir) {
 void eng_destroy(void *p) {
     Inst *in = (Inst *)p;
     if (!in) return;
-    in->stop = true;
+    {
+        std::lock_guard<std::mutex> l(in->bounce.mutex);
+        in->stop = true;
+        in->bounce.changed.notify_all();
+    }
     if (in->th.joinable()) in->th.join();
     delete in;
 }
@@ -931,3 +991,75 @@ const mpc_engine_t engine = {eng_create, eng_destroy, eng_midi, eng_set, eng_get
 
 extern "C" const mpc_engine_t *mpc_engine(void) { return &engine; }
 extern "C" void xenia_render_float(void *p, float *out, int frames) { render_float((Inst *)p, out, frames); }
+
+extern "C" bool xenia_begin_bounce(void *p) {
+    Inst *in = (Inst *)p;
+    Bounce &b = in->bounce;
+    std::unique_lock<std::mutex> lock(b.mutex);
+    b.parked = false;
+    b.events.clear();
+    b.until = in->wr.load();
+    b.active.store(true, std::memory_order_release);
+    b.changed.notify_all();
+    const bool ready = b.changed.wait_for(lock, std::chrono::seconds(10), [&] { return b.parked || in->stop || in->failed; })
+                       && b.parked && !in->stop;
+    if (ready) {                              // drop the live lookahead: from here on audio is made on demand
+        b.until = in->wr.load(std::memory_order_acquire);
+        in->rd.store(b.until, std::memory_order_release);
+    } else {
+        b.active.store(false, std::memory_order_release);
+        b.changed.notify_all();
+    }
+    return ready;
+}
+
+extern "C" void xenia_end_bounce(void *p) {
+    Inst *in = (Inst *)p;
+    Bounce &b = in->bounce;
+    std::lock_guard<std::mutex> lock(b.mutex);
+    if (!b.active) return;
+    b.events.clear();
+    b.resetNotes.store(true);
+    in->rd.store(in->wr.load(std::memory_order_acquire), std::memory_order_release);
+    b.active.store(false, std::memory_order_release);
+    b.changed.notify_all();
+}
+
+extern "C" void xenia_bounce_block(void *p, double offset) {
+    Inst *in = (Inst *)p;
+    Bounce &b = in->bounce;
+    std::lock_guard<std::mutex> lock(b.mutex);
+    const int whole = (int)std::floor(offset);
+    b.blockStart = in->rd.load(std::memory_order_relaxed) + kTargetFill + whole;
+    b.fraction = offset - whole;
+}
+
+extern "C" void xenia_bounce_midi(void *p, const uint8_t *msg, int len, double offset) {
+    Inst *in = (Inst *)p;
+    if (len < 1 || len > 3 || msg[0] < 0x80 || msg[0] >= 0xf0) return;
+    const uint8_t st = msg[0] & 0xf0;
+    if (st == 0xc0 || (st == 0xb0 && len >= 3 && (msg[1] == 0 || msg[1] == 32))) { eng_midi(p, msg, len); return; }   // sound changes
+    Cmd c;
+    c.type = C_MIDI;
+    c.m[0] = msg[0];
+    c.m[1] = len > 1 ? msg[1] : 0;
+    c.m[2] = len > 2 ? msg[2] : 0;
+    Bounce &b = in->bounce;
+    std::lock_guard<std::mutex> lock(b.mutex);
+    const uint32_t frame = b.blockStart + (uint32_t)std::llround(b.fraction + offset);
+    if (b.events.size() < 4096) b.events.push_back({frame, std::move(c)});
+}
+
+extern "C" bool xenia_render_bounce(void *p, float *out, int frames) {
+    Inst *in = (Inst *)p;
+    Bounce &b = in->bounce;
+    std::unique_lock<std::mutex> lock(b.mutex);
+    b.until = in->rd.load(std::memory_order_relaxed) + frames;
+    b.changed.notify_all();
+    const bool done = b.changed.wait_for(lock, std::chrono::seconds(5), [&] {
+        return (int32_t)(in->wr.load(std::memory_order_acquire) - b.until) >= 0 || in->stop || !b.active;
+    }) && (int32_t)(in->wr.load() - b.until) >= 0;
+    if (done) render_float(in, out, frames);
+    else std::fill_n(out, frames * 2, 0.0f);
+    return done;
+}

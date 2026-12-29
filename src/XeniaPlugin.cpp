@@ -25,10 +25,11 @@
 // kept and returned from a save until the engine is ready.
 
 #include "mpc_plugin.h"
+#include "MpcBounce.h"
+#include "dsp/xenia_audio.h"
 
 extern "C" {
 #include "engine.h"
-extern "C" void xenia_render_float(void* inst, float* out, int frames);   // src/dsp/xenia_engine.cpp: the ring as float stereo
 }
 #include "params_gen.h"
 
@@ -55,7 +56,7 @@ extern "C" void xenia_render_float(void* inst, float* out, int frames);   // src
 #endif
 #define XENIA_FOURCC(...) MPC_FOURCC(__VA_ARGS__)   // expands XENIA_UID before MPC_FOURCC counts its arguments
 #ifndef XENIA_VERSION
-#define XENIA_VERSION 1100
+#define XENIA_VERSION 1120
 #endif
 
 namespace {
@@ -155,8 +156,7 @@ public:
     void prepare(double sampleRate, int) override
     {
         step_ = sampleRate > 1000 ? (double)kEngineRate / sampleRate : 1.0;
-        frac_ = 0;
-        have_ = 0;
+        resetResampler();
     }
 
     void reset() override
@@ -168,7 +168,15 @@ public:
     // ---- audio ----------------------------------------------------------------------------------------------------------------
     void process(mpc::ProcessContext& ctx) override
     {
-        if (!inst_) return;
+        if (!inst_ || ctx.numFrames <= 0) return;
+        // bounce / export: process level 4, or (the MPC's Arranger bounce reports 0) a burst of calls after a restart
+        const auto level = host_ ? host_(effect_, audioMasterGetCurrentProcessLevel, 0, 0, nullptr, 0.f) : 0;
+        if (bounce_.synchronize()) endBounce();
+        const bool offline = level == 4 || (level == 0 && bounce_.observing() && bounce_.accelerated(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+            static_cast<int64_t>(1e9 * ctx.numFrames * step_ / kEngineRate)));
+        if (offline) { processBounce(ctx); return; }
+        endBounce();
         float* L = ctx.outputs[0];
         float* R = ctx.numOutputs > 1 ? ctx.outputs[1] : nullptr;
         int frame = 0, mi = 0;
@@ -311,14 +319,60 @@ public:
 
     std::atomic<bool> loading_{false};   // set around an MPC chunk load (wrapped effSetChunk)
     void requestResync() { resync_.store(true); }
+    void hostLifecycle(VstInt32 opcode, VstIntPtr value)
+    {
+        if (opcode == effStopProcess || (opcode == effMainsChanged && !value)) bounce_.stop();
+        else if (opcode == effStartProcess) bounce_.start();
+        else if (opcode == effSetBlockSize && value > 0) bounce_.resize();
+    }
 
 private:
     // 44.1 kHz engine -> host rate. At 44.1 kHz the engine renders straight into the output.
+    void resetResampler() { frac_ = 0; have_ = srcPos_ = srcLen_ = 0; }
+
+    void endBounce()
+    {
+        if (!offline_) return;
+        xenia_end_bounce(inst_);
+        offline_ = bounceReady_ = false;
+        resetResampler();
+    }
+
+    void processBounce(mpc::ProcessContext& ctx)
+    {
+        if (!offline_) {
+            offline_ = true;
+            resetResampler();
+            bounceReady_ = xenia_begin_bounce(inst_);
+        }
+        if (bounceReady_) {
+            xenia_bounce_block(inst_, frac_ - (srcLen_ - srcPos_) - have_);
+            for (int i = 0; i < ctx.numMidiEvents; ++i) {
+                const mpc::MidiEvent& e = ctx.midi[i];
+                xenia_bounce_midi(inst_, e.data, e.size, std::clamp(e.sampleOffset, 0, ctx.numFrames - 1) * step_);
+            }
+        }
+        float* L = ctx.outputs[0];
+        float* R = ctx.numOutputs > 1 ? ctx.outputs[1] : nullptr;
+        for (int frame = 0; frame < ctx.numFrames;) {
+            const int n = std::min(ctx.numFrames - frame, kChunk);
+            renderOut(L + frame, R ? R + frame : nullptr, n);
+            frame += n;
+        }
+    }
+
+    void readAudio(int frames)
+    {
+        if (!offline_) xenia_render_float(inst_, pcm_, frames);
+        else if (bounceReady_) bounceReady_ = xenia_render_bounce(inst_, pcm_, frames);
+        else std::fill_n(pcm_, frames * 2, 0.0f);
+    }
+
     void renderOut(float* L, float* R, int n)
     {
         if (std::fabs(step_ - 1.0) < 1e-9)
         {
-            xenia_render_float(inst_, pcm_, n);
+            readAudio(n);
             for (int i = 0; i < n; ++i)
             {
                 L[i] = pcm_[2 * i];
@@ -331,7 +385,7 @@ private:
             while (have_ < 2 || frac_ >= 1.0)   // keep two source frames: [0] at frac_ = 0, [1] at 1
             {
                 if (have_ >= 2) { src_[0] = src_[2]; src_[1] = src_[3]; --have_; frac_ -= 1.0; }
-                if (srcPos_ >= srcLen_) { xenia_render_float(inst_, pcm_, kChunk); srcPos_ = 0; srcLen_ = kChunk; }
+                if (srcPos_ >= srcLen_) { readAudio(kChunk); srcPos_ = 0; srcLen_ = kChunk; }
                 src_[have_ * 2] = pcm_[srcPos_ * 2];
                 src_[have_ * 2 + 1] = pcm_[srcPos_ * 2 + 1];
                 ++srcPos_;
@@ -781,6 +835,8 @@ private:
     std::atomic<long long> ignoreProgUntil_{0};
     int lastProgram_ = 0;   // worker thread
     // audio thread: resampler
+    MpcBounce bounce_;
+    bool offline_ = false, bounceReady_ = false;
     double step_ = 1.0, frac_ = 0;
     int have_ = 0, srcPos_ = 0, srcLen_ = 0;
     float src_[4] = {0, 0, 0, 0};
@@ -799,6 +855,7 @@ VstIntPtr (*g_origDispatcher)(AEffect*, VstInt32, VstInt32, VstIntPtr, void*, fl
 
 VstIntPtr xeniaDispatcher(AEffect* e, VstInt32 opcode, VstInt32 index, VstIntPtr value, void* ptr, float opt)
 {
+    if (e->object) static_cast<XeniaPlugin*>(e->object)->hostLifecycle(opcode, value);
     if (opcode == effSetChunk && e->object && ptr && value > 0)
     {
         XeniaPlugin* p = static_cast<XeniaPlugin*>(e->object);
