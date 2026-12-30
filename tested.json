@@ -39,5 +39,12 @@
     "firmware": "MPC OS 3.10.1",
     "date": "2026-12-20",
     "note": "Icon-only release (Sounds mode tile and Track Edit icon): same plugin files as 1.1.0, tested on this device on 2026-11-15."
+  },
+  {
+    "version": "1.1.4",
+    "device": "MPC Live III (Gen2)",
+    "firmware": "MPC OS 3.11.0",
+    "date": "2026-12-30",
+    "note": "The 1.1.4 binary copied over 1.1.2: loads, the XT reports Multi mode, a preset picked from BANKS loads and plays. Single mode was tested offline only; not installed from the release zip; bounce not confirmed."
   }
 ]

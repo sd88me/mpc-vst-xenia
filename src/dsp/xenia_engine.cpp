@@ -59,7 +59,9 @@ constexpr int kBanks = 2, kPerBank = 100, kPatchSlots = 30, kDumpLen = 265;   //
 constexpr int kBankTiles = 10, kMaxBanks = 64, kMaxPerBank = 256;
 constexpr int kNameOff = 247, kNameLen = 16;     // in a single dump including its sysex header
 constexpr int kParamOff = 7;                     // first parameter byte of a single dump
-constexpr int kEditBuffer = 0x30;                // LocationH::SingleEditBufferMultiMode, location 0 = part 1: the XT boots in Multi mode, where a dump to 0x20 is ignored
+constexpr int kEditBuffer = 0x30;                // LocationH::SingleEditBufferMultiMode, location 0 = part 1: what dumps are stored with
+constexpr int kEditBufferSingle = 0x20;          // ...SingleEditBufferSingleMode. The XT ignores a dump to the other mode's buffer, and
+                                                 // which mode it boots in depends on the ROM: asked at boot, sends are addressed to match
 constexpr int kDeviceId = 0x7f;                  // omni
 
 using Dump = std::vector<uint8_t>;
@@ -212,6 +214,11 @@ synthLib::SMidiEvent dump_event(const Dump &d) {
     synthLib::SMidiEvent e(synthLib::MidiEventSource::Host);
     e.sysex.assign(d.begin(), d.end());
     return e;
+}
+
+/* Which play mode the XT is in: it answers with F0 3E 0E <dev> 17 <0 single, 1 multi> F7 */
+synthLib::SMidiEvent request_mode() {
+    return sysex_event({0xf0, 0x3e, 0x0e, kDeviceId, (uint8_t)xt::SysexCommand::ModeRequest, 0xf7});
 }
 
 /* A request for ROM single (bank, program) or for the edit buffer */
@@ -464,6 +471,13 @@ void emu_main(Inst *in) {
     // and the edit buffer stayed in its power-on state: silence).
     Dump deferred;
 
+    int edit_buf = kEditBuffer;
+    bool mode_known = false;
+    auto send_sound = [&](Dump d) {                  // (the address is outside the checksum)
+        d[5] = (uint8_t)edit_buf;
+        plugin->addMidiEvent(dump_event(d));
+    };
+
     auto ask_for_sound = [&](int bank, int prog) {
         want.active = true; want.bank = bank; want.prog = prog; want.waited = 0;
         xlog("[sound] request single %d/%d", bank, prog);
@@ -504,7 +518,7 @@ void emu_main(Inst *in) {
                 apply_loaded(in, c.dump, -1, 0);
                 if (!in->ready.load()) { deferred = c.dump; break; }   // the firmware may not be up yet: sent when it first answers
                 want.active = false;
-                plugin->addMidiEvent(dump_event(c.dump));
+                send_sound(c.dump);
                 break;
             case C_INIT:
                 for (int i = 0; i < XT_NUM_PARAMS; i++) {
@@ -554,7 +568,7 @@ void emu_main(Inst *in) {
                 }
             }
         }
-        if (want.active && ++want.waited % 200 == 0) { xlog("[sound] still waiting for %d/%d", want.bank, want.prog); plugin->addMidiEvent(request_single(want.bank, want.prog)); }
+        if (want.active && ++want.waited % 200 == 0) { xlog("[sound] still waiting for %d/%d", want.bank, want.prog); if (!mode_known) plugin->addMidiEvent(request_mode()); plugin->addMidiEvent(request_single(want.bank, want.prog)); }
 
         plugin->process(inputs, outputs, kBlock, 120.0f, 0.0f, false, false);
         block_no++;
@@ -563,6 +577,19 @@ void emu_main(Inst *in) {
         plugin->getMidiOut(midiOut);
         for (auto &e : midiOut) {
             const auto &sx = e.sysex;
+            if (sx.size() == 7 && sx[0] == 0xf0 && sx[1] == 0x3e && sx[2] == 0x0e && sx[4] == (uint8_t)xt::SysexCommand::ModeDump) {
+                const int buf = sx[5] ? kEditBuffer : kEditBufferSingle;
+                if (!mode_known || buf != edit_buf) xlog("[emu] %s mode", sx[5] ? "multi" : "single");
+                const bool moved = buf != edit_buf;
+                edit_buf = buf;
+                mode_known = true;
+                if (moved && !want.active) {             // a sound already sent went to the wrong buffer: send it again
+                    Dump cur;
+                    { std::lock_guard<std::mutex> l(in->sm); cur = in->cur; }
+                    if (cur.size() == (size_t)kDumpLen) send_sound(cur);
+                }
+                continue;
+            }
             if (sx.size() != (size_t)kDumpLen || sx[0] != 0xf0 || sx[1] != 0x3e || sx[2] != 0x0e || sx[4] != (uint8_t)xt::SysexCommand::SingleDump) continue;
             const int bank = sx[5], prog = sx[6];
             if (bank < kBanks && prog < kPerBank) {
@@ -580,7 +607,7 @@ void emu_main(Inst *in) {
                 want.active = false;
                 xlog("[sound] loaded %d/%d \"%s\"", bank, prog, in->names[bank][prog]);
                 if (!deferred.empty()) {                     // a project's sound given before the boot: it wins over the ROM's
-                    plugin->addMidiEvent(dump_event(deferred));
+                    send_sound(deferred);
                     apply_loaded(in, deferred, -1, 0);
                     deferred.clear();
                 } else {
@@ -588,7 +615,7 @@ void emu_main(Inst *in) {
                     d[5] = kEditBuffer;
                     d[6] = 0;
                     d[d.size() - 2] = checksum(d);
-                    plugin->addMidiEvent(dump_event(d));
+                    send_sound(d);
                     apply_loaded(in, d, bank, prog);
                 }
             }
@@ -605,8 +632,12 @@ void emu_main(Inst *in) {
         in->wr.store(w, std::memory_order_release);
     };
 
+    if (const char *m = getenv("XENIA_XT_MODE"))     // tests: the play mode another ROM boots in ("single" or "multi")
+        plugin->addMidiEvent(sysex_event({0xf0, 0x3e, 0x0e, kDeviceId, (uint8_t)xt::SysexCommand::ModeDump, (uint8_t)(m[0] == 's' ? 0 : 1), 0xf7}));
+
     // first sound, and a short run so the ring starts full
     // (a user bank's sound comes from a project's state as a held dump: the first request only waits for the firmware)
+    plugin->addMidiEvent(request_mode());   // before the sound request: the answer says where the sound goes
     ask_for_sound(in->bank.load() < kBanks ? in->bank.load() : 0, in->bank.load() < kBanks ? in->preset.load() : 0);
     in->set_status("Warming up...");
     // (the first sound's edit buffer must have arrived, or the first notes play the ROM's power-on state: silence)
