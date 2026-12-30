@@ -56,7 +56,7 @@ extern "C" {
 #endif
 #define XENIA_FOURCC(...) MPC_FOURCC(__VA_ARGS__)   // expands XENIA_UID before MPC_FOURCC counts its arguments
 #ifndef XENIA_VERSION
-#define XENIA_VERSION 1120
+#define XENIA_VERSION 1130
 #endif
 
 namespace {
@@ -95,6 +95,51 @@ bool isPlayTarget(const char* k) { return !std::strncmp(k, "play", 4) && k[4] >=
 
 thread_local int t_pushing = -1;   // the parameter the worker is telling the host about right now (its echo is ignored)
 
+// How many value updates the plugin sends the host in bulk (a new track, a project or patch load: up to about 600 values).
+// MPC copies each update to 16 listeners on a queue of 10240 messages (640 updates) that its main thread empties. While that thread
+// is busy (adding a track, loading a project) nothing is taken off, and MPC's audio thread waits for ever on a full queue while the
+// main thread waits for the audio thread: MPC freezes (seen on a Live III with the JV-880 and Jade, 2026-12). So bulk updates are sent in a first burst and
+// then at a steady rate, slower just after a track or a project was loaded. One budget for every Xenia in the process: they share
+// the queue. What does not fit now stays "not told" and goes out in a later sweep. Updates that answer the user are always sent, and
+// count against the budget.
+class HostBudget
+{
+public:
+    void loading(long long now) { std::lock_guard<std::mutex> g(mu_); refill(now); loadedAt_ = now; tokens_ = std::min(tokens_, (double)kLoadBurst); }
+    // The user tapped something: the main thread is running, so the slow period after a load is over.
+    void tapped(long long now)
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        refill(now);
+        if (now - loadedAt_ > 1000) loadedAt_ = std::min(loadedAt_, now - kLoadMs);
+    }
+    bool take(long long now)
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        refill(now);
+        if (tokens_ < 1.0) return false;
+        tokens_ -= 1.0;
+        return true;
+    }
+    void spend(long long now) { std::lock_guard<std::mutex> g(mu_); refill(now); tokens_ = std::max(tokens_ - 1.0, -(double)kBurst); }
+
+private:
+    static constexpr int kBurst = 250, kPerSecond = 400;           // normally (the main thread is running)
+    static constexpr int kLoadBurst = 250, kLoadPerSecond = 40;    // for kLoadMs after a track or a state was loaded
+    static constexpr long long kLoadMs = 10000;
+    void refill(long long now)
+    {
+        const long long end = loadedAt_ + kLoadMs, slow = std::max(0LL, std::min(now, end) - at_), all = std::max(0LL, now - at_);
+        const double cap = now < end ? kLoadBurst : kBurst;
+        tokens_ = std::min(cap, tokens_ + (slow * kLoadPerSecond + (all - slow) * kPerSecond) / 1000.0);
+        at_ = std::max(at_, now);
+    }
+    std::mutex mu_;
+    double tokens_ = kLoadBurst;
+    long long at_ = 0, loadedAt_ = -kLoadMs;
+};
+HostBudget g_hostBudget;
+
 } // namespace
 
 class XeniaPlugin : public mpc::Plugin
@@ -122,6 +167,9 @@ public:
             held_[i].store(false); release_[i].store(false); hostMoved_[i].store(false);
             hostAt_[i].store(0); told_[i].store(-1.0e9f);
         }
+        owed_.assign(n, 0);
+        hostHas_.resize(n);   // a host reads every value when it has made the plugin: the defaults
+        for (size_t i = 0; i < (size_t)n; ++i) hostHas_[i] = getNormalised((int)i);
         lastPos_.assign(n, -1.0f);
         textHash_.assign(n, 0u);
 
@@ -138,6 +186,7 @@ public:
         skinFile_ = folder + "/xenia-skin.txt";   // the skin switch: one setting for every instance and project
         skin_.store(readSkin());
         store(kSkin, (float)skin_.load());
+        g_hostBudget.loading(nowMs());
         worker_ = std::thread(&XeniaPlugin::workerMain, this);
     }
 
@@ -225,6 +274,7 @@ public:
         {
             if (plain < 0.5f) { held_[index].store(false); if (s.flags & kTile) hostMoved_[index].store(true); return; }
             if (held_[index].exchange(true)) return;
+            g_hostBudget.tapped(nowMs());
             engineSet(s.key, "1");               // the engine's own verbs (preset_next wraps, tiles pick, PANIC, INIT PATCH ...)
             if (s.flags & kStep) hostMoved_[s.stepTarget].store(true);
             if (s.flags & kTile) hostMoved_[index].store(true);   // the tile shows "<key>_on", read back by the worker
@@ -437,6 +487,7 @@ private:
 
     void applyState(const std::string& s)
     {
+        g_hostBudget.loading(nowMs());
         if (!inst_ || !isState(s)) return;
         engineSet("state", s.c_str());
         if (!engineReady()) { std::lock_guard<std::mutex> g(stateMu_); pendingState_ = s; }
@@ -471,8 +522,14 @@ private:
     }
 
     // ---- worker: debounced parameter 0, momentary releases, everything the engine changes by itself -----------------------------
-    void pushValue(int i, float plain)
+    bool untold(int i) const { return told_[i].load() < -1.0e8f; }   // not told since the last load
+
+    // bulk = already paid for with mayTell(); everything else is sent whatever the budget says, and counted.
+    void pushValue(int i, float plain, bool bulk = false)
     {
+        if (!bulk) g_hostBudget.spend(nowMs());
+        hostHas_[(size_t)i] = -1.0f;
+        owed_[(size_t)i] = 0;
         told_[i] = plain;
         store(i, plain);
         t_pushing = i;
@@ -525,7 +582,10 @@ private:
         if (notifyUi_.exchange(false)) { t_pushing = kUiParam; notifyHostParameterChanged(kUiParam); t_pushing = -1; }
         if (resync_.exchange(false))
         {
-            for (int i = 0; i < kNumParams; ++i) { told_[i].store(-1.0e9f); hostMoved_[i].store(true); }
+            for (int i = 0; i < kNumParams; ++i) told_[i].store(-1.0e9f);   // every value is due again, as the budget allows
+            if (!firstSync_) std::fill(hostHas_.begin(), hostHas_.end(), -1.0f);   // after a state load the host may have any value
+            firstSync_ = false;
+            fullDue_ = true;
             std::fill(textHash_.begin(), textHash_.end(), 0u);
         }
 
@@ -533,31 +593,56 @@ private:
         // tile is read back
         char buf[128];
         bool full = force;
+        if (fullDue_) { full = true; fullDue_ = false; }
         if (engineGet("display_rev", buf, sizeof buf))
         {
             const uint32_t r = fnv(buf) | 1u;
             if (r != lastRev_) { lastRev_ = r; full = true; }
         }
         int changed = 0;
+        const long long budgetNow = nowMs();
+        // A value the engine changed by itself: may it be sent now? If not, it is stored (so the host reads the right value if it
+        // asks) and stays owed: a later pass finds it again.
+        const auto mayTell = [&](int i, float v)
+        {
+            float& has = hostHas_[(size_t)i];
+            const bool hasIt = untold(i) && hostAt_[i].load() == 0 && has >= 0.0f && has == param(i).toNormalised(v);
+            has = -1.0f;
+            if (hasIt) { told_[i].store(v); owed_[(size_t)i] = 0; return false; }   // a new track: the host has this value
+            if (force || g_hostBudget.take(budgetNow)) return true;
+            store(i, v);
+            owed_[(size_t)i] = 1;
+            owing_ = true;
+            if (full) ++changed;
+            return false;
+        };
+        owing_ = false;
         for (int i = 0; i < kNumParams; ++i)   // the engine's keys: the released ones and those appended after the favourite keys
         {
             const PSpec& s = g_pspecs[i];
             if (s.flags & (kUi | kReserved | kLocal)) continue;
             const bool moved = hostMoved_[i].exchange(false);
-            if (!(moved || full)) continue;
+            if (!(moved || full || owed_[(size_t)i])) continue;
             if (s.flags & kTile)
             {
                 char k2[64];
                 std::snprintf(k2, sizeof k2, "%s_on", s.key);
                 const float on = engineGet(k2, buf, sizeof buf) && std::atoi(buf) ? 1.0f : 0.0f;
                 if (on < 0.5f) held_[i].store(false);   // dark: the host sends no 0 for a tile the engine turned off, so its next tap must fire
-                if (moved || on != told_[i]) { pushValue(i, on); if (!moved) ++changed; }
+                if (moved || on != told_[i] || owed_[(size_t)i])
+                {
+                    const bool bulk = !moved && (untold(i) || owed_[(size_t)i]);
+                    if (bulk && !mayTell(i, on)) continue;
+                    pushValue(i, on, bulk);
+                    if (!moved) ++changed;
+                }
+                else owed_[(size_t)i] = 0;
                 continue;
             }
             if (!(s.flags & kPolled)) continue;
-            if (i == 0 && pend0At_.load()) { if (moved) hostMoved_[0].store(true); continue; }
+            if (i == 0 && pend0At_.load()) { if (moved) hostMoved_[0].store(true); else { owed_[0] = 1; owing_ = true; } continue; }
             // while the host is still moving it, don't send the engine's value back under the finger; read it back once it has rested
-            if (!force && now - hostAt_[i].load() < 300) { if (moved || full) hostMoved_[i].store(true); continue; }
+            if (!force && now - hostAt_[i].load() < 300) { if (moved) hostMoved_[i].store(true); else { owed_[(size_t)i] = 1; owing_ = true; } continue; }
             if (!engineGet(s.key, buf, sizeof buf)) continue;
             float v;
             if ((s.flags & kChoice) && isPlayTarget(s.key))   // the engine answers with the label
@@ -567,7 +652,10 @@ private:
             }
             else v = (float)std::atof(buf);
             v = std::min(std::max(v, s.min), s.max);
-            if (moved || v != told_[i]) { pushValue(i, v); if (!moved) ++changed; }
+            if (!moved && v == told_[i] && !owed_[(size_t)i]) continue;
+            if (!moved && !mayTell(i, v)) continue;
+            pushValue(i, v, !moved);
+            if (!moved) ++changed;
         }
 
         // text readouts: every 100 ms; a changed text bumps the counter (the host re-reads text when the value moves)
@@ -579,11 +667,14 @@ private:
                 if (!(s.flags & kText) || (s.flags & (kUi | kReserved | kLocal))) continue;
                 const uint32_t h = engineGet(s.key, buf, sizeof buf) ? fnv(buf) | 1u : 1u;
                 if (h == textHash_[(size_t)i]) continue;
+                const bool tile = (s.flags & kTile) != 0;   // a tile's value is its lit state: its text sends no update
+                const bool bulk = !tile && textHash_[(size_t)i] == 0;   // after a load
+                if (bulk && !force && !g_hostBudget.take(budgetNow)) continue;   // next time
                 textHash_[(size_t)i] = h;
                 textChanged = true;
-                if (s.flags & kTile) continue;   // a tile's value is its lit state
+                if (tile) continue;
                 counter_ = (counter_ + 1) % 1024;
-                pushValue(i, (float)counter_);
+                pushValue(i, (float)counter_, bulk);
             }
         // Many values at once or new text: one display update, at most every 100 ms. Never periodically: it re-lists programs and
         // closes the PRESET menu.
@@ -818,6 +909,9 @@ private:
     std::atomic<float>* told_ = nullptr;       // the value the host was last told (or sent), per parameter
     std::vector<float> lastPos_;               // the host's last position, for settle()
     std::vector<uint32_t> textHash_;
+    std::vector<float> hostHas_;   // worker thread: the value the host read from a new instance (normalised), -1: not known
+    std::vector<char> owed_;       // worker thread: stored for the host to read, but not told yet
+    bool firstSync_ = true, fullDue_ = false, owing_ = false;
     std::mutex stateMu_;
     std::string pendingState_;                 // a project's state given before the engine booted
     std::mutex favMu_;
